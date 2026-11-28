@@ -6,14 +6,17 @@ import { parseSource } from './parser.js';
 import { extractTree, extractLite, extractResource, extractMarkdown } from './extract.js';
 import { buildFile, linkRefs, NameIndex, resolveImports } from './linker.js';
 import { DEFAULT_IGNORE_DIRS } from './constants.js';
+import { ignoredPaths } from './gitignore.js';
 
 const MAX_BYTES = 1_000_000;
 export const sha256 = (s) => crypto.createHash('sha256').update(s).digest('hex');
 
-// Read-only walk: never writes into the repo being indexed. Ignore entries are either a bare directory
-// name (matched anywhere) or a root-relative path such as ".claude/worktrees". Directories holding a `.git`
-// *file* (linked worktrees, submodules) are separate checkouts and are skipped.
+// Read-only walk: never writes into the repo being indexed. Skips gitignored entries (nested repositories use their
+// own rules) and configured ignores: a bare directory name (matched anywhere) or a root-relative path such as
+// ".claude/worktrees". Directories holding a `.git` *file* (linked worktrees, submodules) are skipped.
 export async function* walk(root, ignore = DEFAULT_IGNORE_DIRS) {
+  root = path.resolve(root);
+  const ignored = await ignoredPaths(root);
   const names = new Set(ignore.filter((i) => !i.includes('/')));
   const paths = new Set(ignore.filter((i) => i.includes('/')).map((i) => i.replace(/^\.?\/+|\/+$/g, '')));
   const stack = [root];
@@ -25,10 +28,13 @@ export async function* walk(root, ignore = DEFAULT_IGNORE_DIRS) {
     for (const e of ents) {
       const full = path.join(dir, e.name);
       if (e.isDirectory()) {
+        if (ignored.has(full)) continue;
+        if (e.name === '.git') continue;
         if (names.has(e.name)) continue;
         if (paths.size && paths.has(path.relative(root, full).split(path.sep).join('/'))) continue;
+        try { if ((await fs.stat(path.join(full, '.git'))).isDirectory()) for (const p of await ignoredPaths(full)) ignored.add(p); } catch {}
         stack.push(full);
-      } else if (e.isFile() && langForFile(e.name)) yield full;
+      } else if (e.isFile() && !ignored.has(full) && langForFile(e.name)) yield full;
     }
   }
 }

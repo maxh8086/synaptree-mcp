@@ -87,6 +87,19 @@ test('search_code with a JS-only pattern uses the JS fallback', async () => {
   assert.ok(out.matches.some((m) => m.file === 'n.js' && m.text.includes('42')), JSON.stringify(out));
 });
 
+test('search_code fallback excludes gitignored files', async (t) => {
+  if (!HAS_GIT) return t.skip('git not on PATH');
+  const dir = tmpDir('gr-ignore-'); git(dir, 'init', '-q');
+  fs.mkdirSync(path.join(dir, 'data'));
+  fs.writeFileSync(path.join(dir, '.gitignore'), 'data/\n');
+  fs.writeFileSync(path.join(dir, 'data', 'store.json'), '{"secret":"SECRET42"}\n');
+  const { ctx } = makeCtx(); setMeta(ctx, 'proj', { root: dir });
+  for (const pattern of ['SECRET\\d+', 'SECRET42']) {
+    const out = await runTool(ctx, 'search_code', { project: 'proj', pattern });
+    assert.deepEqual(out.matches, []);
+  }
+});
+
 test('search_code works in a non-git directory (fallback)', async () => {
   const dir = tmpDir('gr-nogit-');
   fs.writeFileSync(path.join(dir, 'x.js'), 'const answer = 7;\n');

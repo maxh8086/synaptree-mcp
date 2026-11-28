@@ -6,6 +6,7 @@ import path from 'node:path';
 import fs from 'node:fs/promises';
 import { watch } from 'chokidar';
 import { indexFiles } from './indexer.js';
+import { ignoredFiles } from './gitignore.js';
 
 export const DESIGNS_DIR = path.join('docs', 'designs');
 export const WRITE_STABILITY_MS = 1000;
@@ -56,6 +57,7 @@ export function createDesignIngestor({ db, tenant, project, root, grammarsDir, l
     upsert(full) {
       return enqueue(async () => {
         if (!isMarkdown(full)) return null;
+        if ((await ignoredFiles(root, [full])).length) return null;
         const source = await fs.readFile(full, 'utf8');
         return indexFiles(db, t, project, [{ rel: relOf(root, full), source }], { grammarsDir });
       }, `index ${full}`);

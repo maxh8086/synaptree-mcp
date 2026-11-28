@@ -3,68 +3,78 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { runTool } from '../../src/mcp.js';
+import { callTool, runTool } from '../../src/mcp.js';
 import { Store } from '../../src/store.js';
 import { Llm } from '../../src/llm.js';
-import { savingsSummary } from '../../src/savings.js';
+import { savingsSummary, TRACKED } from '../../src/savings.js';
+import { estimateTokens } from '../../src/llm.js';
 
-// Project "p" has a 4000-char file (1000 tokens) and a 2000-char file (500 tokens).
-function setup(rows) {
+function setup(rows = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sv-'));
   const root = path.join(dir, 'repo'); fs.mkdirSync(root);
-  fs.writeFileSync(path.join(root, 'a.js'), 'x'.repeat(4000));
-  fs.writeFileSync(path.join(root, 'b.js'), 'y'.repeat(2000));
-  const store = new Store(dir);
-  store.set('projects', { 'u1/p': { root } });
-  const db = {
-    async run(cy) {
-      if (/RETURN f\.file_path AS file_path/.test(cy)) return [{ file_path: 'a.js' }, { file_path: 'b.js' }];
-      if (/properties\(n\) AS n/.test(cy) && /qualified_name:\$q/.test(cy)) return rows.node ? [{ n: rows.node }] : [];
-      return rows.list ?? [];
-    },
-  };
-  return { ctx: { db, store, llm: new Llm(store), cfg: {}, tenant: { user_id: 'u1' } }, store };
+  for (let i = 0; i < 8; i++) fs.writeFileSync(path.join(root, `f${i}.js`), 'x'.repeat(i === 7 ? 12000 : 4000));
+  const store = new Store(dir); store.set('projects', { 'u1/p': { root } });
+  const db = { async run(cy) {
+    if (/qualified_name:\$q/.test(cy)) return rows.node ? [{ n: rows.node }] : [];
+    return rows.list ?? [];
+  } };
+  return { ctx: { db, store, llm: new Llm(store), cfg: {}, tenant: { user_id: 'u1' } }, store, root };
 }
+const list = (...paths) => paths.map((file_path, i) => ({ qualified_name: `n${i}`, file_path }));
 
-test('tracked MCP calls record response, baseline (distinct files) and saved', async () => {
-  const { ctx, store } = setup({ list: [{ qualified_name: 'a1', file_path: 'a.js' }, { qualified_name: 'a2', file_path: 'a.js' }, { qualified_name: 'b1', file_path: 'b.js' }] });
-  const out = await runTool(ctx, 'search_graph', { project: 'p' }, { track: true });
-  const s = savingsSummary(store);
-  assert.equal(s.calls, 1);
-  assert.equal(s.baseline, 1500); // a.js counted once
-  assert.equal(s.response, Math.ceil(JSON.stringify(out).length / 4));
-  assert.equal(s.saved, Math.max(0, 1500 - s.response));
-  assert.equal(s.by_tool.search_graph.calls, 1);
+test('daily file credit is deduped across calls and tools; next day credits again', async () => {
+  const { ctx, store } = setup({ list: list('f0.js', 'f1.js') });
+  const { record, measure } = await import('../../src/savings.js');
+  const m = await measure(ctx, 'search_graph', { project: 'p' }, { results: [{ file_path: 'f0.js' }, { file_path: 'f1.js' }] });
+  m.response = 0; record(ctx, 'search_graph', m);
+  const m2 = await measure(ctx, 'trace_path', { project: 'p' }, { nodes: [{ file_path: 'f0.js' }, { file_path: 'f1.js' }] });
+  m2.response = 0; record(ctx, 'trace_path', m2);
+  const first = savingsSummary(store);
+  assert.equal(first.baseline, 2000);
+  const day2 = '2099-01-02';
+  record(ctx, 'search_graph', await measure(ctx, 'search_graph', { project: 'p' }, { results: [{ file_path: 'f0.js' }] }), day2);
+  assert.equal(savingsSummary(store, day2).baseline, 1000);
 });
 
-test('get_architecture baseline is every indexed file', async () => {
-  const { ctx, store } = setup({});
-  await runTool(ctx, 'get_architecture', { project: 'p' }, { track: true });
-  assert.equal(savingsSummary(store).by_tool.get_architecture.baseline, 1500);
+test('first five distinct result files only and each file capped at 2000', async () => {
+  const { ctx, store } = setup({ list: list('f0.js', 'f0.js', 'f1.js', 'f2.js', 'f3.js', 'f4.js', 'f7.js') });
+  const { record, measure } = await import('../../src/savings.js');
+  const m = await measure(ctx, 'search_graph', { project: 'p' }, { results: list('f0.js', 'f0.js', 'f1.js', 'f2.js', 'f3.js', 'f4.js', 'f7.js') });
+  m.response = 0; record(ctx, 'search_graph', m);
+  assert.equal(savingsSummary(store).baseline, 5000);
 });
 
-test('saved never goes negative', async () => {
-  const { ctx, store } = setup({ list: [{ qualified_name: 'z', file_path: 'missing.js', name: 'z'.repeat(500) }] });
-  await runTool(ctx, 'search_graph', { project: 'p' }, { track: true });
-  const s = savingsSummary(store);
-  assert.equal(s.baseline, 0);
-  assert.equal(s.saved, 0);
-  assert.equal(s.calls, 1);
-});
-
-test('failed calls and untracked callers are not counted', async () => {
-  const { ctx, store } = setup({});
-  await assert.rejects(runTool(ctx, 'get_code_snippet', { project: 'p', qualified_name: 'nope' }, { track: true }), (e) => e.status === 404);
-  await runTool(ctx, 'search_graph', { project: 'p' }); // REST / UI path: no track option
-  await runTool(ctx, 'get_usage', {}, { track: true }); // not a tracked tool
+test('get_architecture is not measured and old key is untouched', async () => {
+  const { ctx, store } = setup();
+  store.set('token_savings', { old: { search_graph: { calls: 99 } } });
+  await runTool(ctx, 'get_architecture', { project: 'p' });
+  assert.deepEqual(TRACKED, ['get_code_snippet', 'search_graph', 'trace_path']);
   assert.equal(savingsSummary(store).calls, 0);
+  assert.deepEqual(store.get('token_savings'), { old: { search_graph: { calls: 99 } } });
 });
 
-test('get_code_snippet baseline is the whole file; get_usage exposes savings', async () => {
-  const { ctx } = setup({ node: { qualified_name: 'a1', file_path: 'a.js', start_line: 1, end_line: 2, label: 'Function' } });
-  await runTool(ctx, 'get_code_snippet', { project: 'p', qualified_name: 'a1' }, { track: true });
+test('MCP response is measured from rendered content including HUD; compact and JSON differ', async () => {
+  const { ctx, store } = setup({ list: list('f0.js') });
+  const compact = await callTool(ctx, 'search_graph', { project: 'p' });
+  const s = savingsSummary(store);
+  assert.equal(s.response, compact.content.reduce((n, b) => n + estimateTokens(b.text ?? JSON.stringify(b)), 0));
+  await callTool(ctx, 'search_graph', { project: 'p', format: 'json' });
+  assert.ok(savingsSummary(store).response > s.response);
+});
+
+test('net saved never goes negative; failed calls and REST calls are not tracked', async () => {
+  const { ctx, store } = setup();
+  assert.equal((await callTool(ctx, 'get_code_snippet', { project: 'p', qualified_name: 'nope' })).isError, true);
+  await runTool(ctx, 'search_graph', { project: 'p' });
+  assert.equal(savingsSummary(store).calls, 0);
+  const { ctx: c, store: s } = setup({ list: list('missing.js') });
+  await callTool(c, 'search_graph', { project: 'p' });
+  assert.equal(savingsSummary(s).saved, 0);
+});
+
+test('get_usage exposes savings', async () => {
+  const { ctx } = setup({ list: list('f0.js') });
+  await callTool(ctx, 'search_graph', { project: 'p' });
   const u = await runTool(ctx, 'get_usage', {});
-  assert.equal(u.savings.baseline, 1000);
-  assert.equal(u.savings.calls, 1);
-  assert.ok('tokens_used' in u && 'by_tool' in u.savings && u.savings.history.length === 1);
+  assert.ok(u.savings.baseline > 0 && u.savings.calls === 1 && u.savings.history.length === 1);
 });

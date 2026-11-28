@@ -5,6 +5,7 @@ import { ingestAst } from './ast-ingest.js';
 import { AST_FILE } from './ast.js';
 import { AST_LABEL, DEFAULT_IGNORE_DIRS } from './constants.js';
 import { WRITE_STABILITY_MS, WRITE_POLL_MS } from './watcher.js';
+import { ignoredFiles } from './gitignore.js';
 
 const relOf = (root, full) => path.relative(root, full).split(path.sep).join('/');
 function ignored(root, full) {
@@ -20,10 +21,12 @@ export function startAstWatcher(ctx, { root = process.cwd(), project = process.e
   const enqueue = batch => {
     queue = queue.then(async () => {
       const upserts = []; const removals = [];
+      const candidates = batch.filter(([full, type]) => type !== 'unlink' && type !== 'unlinkDir' && AST_FILE.test(relOf(root, full)) && !ignored(root, full)).map(([full]) => full);
+      const gitIgnored = new Set((await ignoredFiles(root, candidates)).map(f => path.resolve(f)));
       for (const [full, type] of batch) {
         const rel = relOf(root, full);
         if (type === 'unlink' || type === 'unlinkDir') { removals.push(rel); continue; }
-        if (!AST_FILE.test(rel) || ignored(root, full)) continue;
+        if (!AST_FILE.test(rel) || ignored(root, full) || gitIgnored.has(path.resolve(full))) continue;
         try { const st = await fs.stat(full); if (st.size > 1_000_000) continue; upserts.push({ rel, source: await fs.readFile(full, 'utf8') }); }
         catch (err) { if (err.code !== 'ENOENT') log(`[synaptree-ast-watch] read ${rel}: ${err.message}`); }
       }
