@@ -5,6 +5,7 @@
 ### Added
 
 - `locate` returns a symbol's code and direct callers in one lookup.
+- `check_changes` lists findings for the changes since a base: completion gate reasons and findings, removed symbols still referenced, and callers of changed symbols. Read-only.
 - Repository guardrails: path validation, pinned repository manifests, a Claude Code hook, and an audited completion gate with Semgrep 1.187.0 and duplicate-body checks.
 - GraphRAG schema on Neo4j 5.26 Community: `ASTNode` and `SemanticNode` labels with composite keys, and the 384-dimension cosine vector index `semantic_memory_index`. Embeddings are stored as `LIST<FLOAT>`. `npm run graph:setup` applies the schema.
 - Local CPU embeddings with `@huggingface/transformers` (`Xenova/bge-small-en-v1.5`, quantised by default). The model is downloaded from huggingface.co on first use and cached under `<data dir>/models`.

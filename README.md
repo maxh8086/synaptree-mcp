@@ -58,6 +58,7 @@ Graph size (nodes / edges)     587 / 1,961     2,054 / 6,268   666 / 1,288
 ```
 Tool               Answers                                  How an LLM uses it
 locate             Where is X defined and who calls it?     Simple or qualified name in; code and direct callers out
+check_changes      What did my edits break?                 Project and optional base in; findings since the base out
 search_graph       Where is symbol X defined?               Name or pattern in, TSV of qualified names out
 search_code        Which files mention this text?           Regex in, file:line:text lines out
 get_code_snippet   What does this function look like?       Qualified name in, only that symbol's lines out

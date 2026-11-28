@@ -139,3 +139,13 @@ export function renderLocate(o) {
   }
   return lines.join('\n');
 }
+
+// check_changes: header, notes, then findings (already ordered) cut at max_findings.
+export function renderChangeCheck(o) {
+  const head = `base ${o.base ?? 'unknown'}, ${o.files ?? 'unknown'} files changed, ${o.clean ? 'clean' : `${o.blocking} blocking`}`;
+  const lines = [head, ...(o.notes ?? [])];
+  const shown = o.items.slice(0, o.max_findings);
+  for (const i of shown) lines.push([i.severity, i.rule, i.where, i.message].filter(Boolean).join(' '));
+  if (o.items.length > shown.length) lines.push(`# +${o.items.length - shown.length} more, raise max_findings`);
+  return lines.join('\n');
+}
