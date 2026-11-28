@@ -41,6 +41,7 @@ test('sha256 is stable', () => { assert.equal(sha256('x'), sha256('x')); });
 
 // --- ignore list, worktrees and pruning ---------------------------------------------------------
 import fs from 'node:fs';
+import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { indexRepository, walk } from '../../src/indexer.js';
@@ -60,6 +61,42 @@ const pruningDb = () => {
 };
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'idx-'));
 const put = (root, rel, body) => { const f = path.join(root, rel); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, body); };
+
+for (const [method, blocked] of [['readdir', 'sub'], ['readFile', 'sub/b.js'], ['stat', 'sub/b.js']]) {
+  test(`failed ${method} preserves the index and still refreshes readable files`, async (t) => {
+    const root = tmp(), db = pruningDb();
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    put(root, 'sub/b.js', 'export const b = 1;');
+    put(root, 'a.js', 'export const a = 1;');
+    await indexRepository(db, T, 'proj', root);
+    put(root, 'a.js', 'export const a = 2;');
+    const original = fsp[method];
+    t.mock.method(fsp, method, async (file, ...args) => {
+      if (file === path.join(root, blocked)) throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+      return original(file, ...args);
+    });
+    const prune = t.mock.method(db, 'pruneFolders'), del = t.mock.method(db, 'deleteFile');
+    const stats = await indexRepository(db, T, 'proj', root);
+    assert.equal(stats.removed, 0);
+    assert.ok(stats.not_removed.includes(blocked));
+    assert.equal(stats.indexed, 1);
+    assert.equal(db.files.get('a.js').hash, sha256('export const a = 2;'));
+    assert.ok(db.files.has('sub/b.js') && db.folders.has('proj.sub'));
+    assert.equal(prune.mock.callCount(), 0);
+    assert.equal(del.mock.callCount(), 0);
+  });
+}
+
+test('an empty walk preserves a non-empty index', async (t) => {
+  const root = tmp(), db = pruningDb();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  assert.ok(!('not_removed' in await indexRepository(db, T, 'proj', root)));
+  db.files.set('old.js', { hash: 'old', nodes: [] });
+  const stats = await indexRepository(db, T, 'proj', root);
+  assert.equal(stats.removed, 0);
+  assert.match(stats.not_removed, /no files.*1/);
+  assert.ok(db.files.has('old.js'));
+});
 
 test('(a) .claude/worktrees and nested worktrees yield no nodes', async () => {
   const root = tmp();
@@ -89,7 +126,9 @@ test('(b) renamed file: old qualified_name gone, new present, orphan folder prun
   fs.mkdirSync(path.join(root, 'router'));
   fs.renameSync(path.join(root, 'gateway/compose.js'), path.join(root, 'router/compose.js'));
   fs.rmdirSync(path.join(root, 'gateway'));
-  await indexRepository(db, T, 'proj', root);
+  const stats = await indexRepository(db, T, 'proj', root);
+  assert.equal(stats.removed, 1);
+  assert.ok(!('not_removed' in stats));
   assert.ok(!db.files.has('gateway/compose.js'));
   assert.ok(db.files.has('router/compose.js'));
   assert.ok(!db.folders.has('proj.gateway'));
