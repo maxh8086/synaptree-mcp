@@ -77,6 +77,19 @@ test('upsert reads the file and routes it through indexFiles as a File with head
   }
 });
 
+test('upsert skips a gitignored design file', async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'syn-watch-ignore-'));
+  try {
+    const { execFileSync } = await import('node:child_process');
+    try { execFileSync('git', ['init', '-q'], { cwd: tmp, stdio: 'ignore' }); } catch { return; }
+    await fs.writeFile(path.join(tmp, '.gitignore'), 'docs/designs/private.md\n');
+    const file = path.join(tmp, 'docs', 'designs', 'private.md'); await fs.mkdir(path.dirname(file), { recursive: true }); await fs.writeFile(file, '# Private');
+    let writes = 0; const db = fakeDb(); db.fileHashes = async () => new Map(); db.replaceFile = async () => { writes++; };
+    const ing = createDesignIngestor({ db, tenant: { user_id: 'u1' }, project: 'demo', root: tmp, log: () => {} });
+    assert.equal(await ing.upsert(file), null); assert.equal(writes, 0);
+  } finally { await fs.rm(tmp, { recursive: true, force: true }); }
+});
+
 test('events are applied one at a time, and a failure does not stop the queue', async () => {
   const order = [];
   const db = fakeDb();

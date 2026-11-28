@@ -61,7 +61,7 @@ Server counters after this session: baseline 222,048, response 2,235, **saved 21
 | `get_usage` built-in (approx. same task set) | ~213,000 | ~2,200 | ~211,000 |
 | This benchmark, realistic (tokenizer) | 21,163 | 1,540 | 19,623 |
 
-The built-in "tokens saved" is about **11x the realistic figure**. Its percentage (99%) looks fine; its absolute number should not be quoted as real savings. The fix would be to exclude generated files and model grep+window reads rather than whole files. `src/savings.js` is unchanged.
+These historical built-in figures use the old method (about **11x the realistic figure**) and are not re-measured. The current estimate tracks only `get_code_snippet`, `search_graph` and `trace_path`, credits at most five distinct files per call and 2,000 tokens per file once per day, and subtracts all rendered MCP reply text; `get_architecture` is excluded.
 
 ## Checks from the first version (fixed or verified)
 

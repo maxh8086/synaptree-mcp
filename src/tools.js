@@ -641,7 +641,7 @@ export function buildTools() {
     async (ctx, a) => {
       try { return ctx.llm.save(a); } catch (e) { throw new HttpError(400, e.message); }
     });
-  add('get_usage', 'LLM token usage for today against the daily budget, plus estimated tokens saved by graph tools (savings: saved, baseline, response, calls, by_tool).', {},
+  add('get_usage', 'LLM token usage for today against the daily budget, plus a rough estimate of tokens saved by get_code_snippet, search_graph and trace_path (capped, each file once per day, net of replies); get_architecture is not counted.', {},
     async (ctx) => ({ ...ctx.llm.usage(), savings: savingsSummary(ctx.store) }));
 
   // ---- ERD: read-only. Connection secrets are sealed server-side and never returned. ----

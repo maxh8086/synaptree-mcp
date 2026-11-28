@@ -27,6 +27,9 @@
 
 ### Fixed
 
+- Files ignored by git (for example under `data/`) are no longer indexed or picked up by the file watchers, when git is available and the folder is a checkout. Re-index to purge ones indexed earlier. Files pushed by the sync client are not filtered.
+- `search_code` could return lines from gitignored files through its JavaScript fallback. The fallback now skips them.
+- The "tokens saved" estimate was heavily overstated. It no longer counts `get_architecture`, credits at most 5 files per call and 2,000 tokens per file, counts each file once per day, and subtracts all reply text actually sent. Totals recorded by the old method are no longer shown.
 - The Synaptree plugin declares its MCP server in `.claude-plugin/plugin.json` (version 1.0.1) and `.mcp.json` is removed, so opening this repository no longer adds a project server that fails to start on the unfilled `${CLAUDE_PLUGIN_ROOT}`.
 - Local embeddings failed to load in the Alpine image (`ld-linux-x86-64.so.2` not found).
 - The store now saves via a temp file and rename, so a crash cannot truncate `store.json`.

@@ -19,3 +19,18 @@ test('watcher batches AST changes, ignores hidden paths and drains on close', as
   assert.ok(calls.length > 0);
   assert.ok(calls.every(x => x.p.user_id === 'u' && x.p.repo_name === 'r'));
 });
+
+test('AST watcher does not ingest gitignored files', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ast-watch-ignore-'));
+  try {
+    try { execFileSync('git', ['init', '-q'], { cwd: root, stdio: 'ignore' }); } catch { return; }
+    await fs.writeFile(path.join(root, '.gitignore'), 'secret.js\n');
+    await fs.writeFile(path.join(root, 'secret.js'), 'export const secret = 1;');
+    let writes = 0;
+    const db = { run: async () => [], driver: { session: () => ({ executeWrite: async fn => fn({ run: async () => { writes++; return { records: [] }; } }), close: async () => {} }) } };
+    const w = startAstWatcher({ db, tenant: { user_id: 'u' } }, { root, project: 'r', log: () => {} });
+    await w.ingestor.upsert(path.join(root, 'secret.js')); await w.close();
+    assert.equal(writes, 0);
+  } finally { await fs.rm(root, { recursive: true, force: true }); }
+});

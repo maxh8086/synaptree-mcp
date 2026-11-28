@@ -115,6 +115,8 @@ WORKSPACE_DIR (compose)        (set in .env)            Host folder mounted read
 
 Indexing skips `node_modules`, `.git`, `.claude`, `.claude/worktrees`, `.worktrees`, build output and virtualenvs by default. `SYNAPTREE_IGNORE` appends more entries: a bare name (`vendor`) matches a directory anywhere, a root-relative path (`apps/legacy/generated`) matches that one directory. Any directory holding a `.git` *file* (a linked worktree or submodule) is a separate checkout and is skipped too.
 
+When git is available and the folder is a checkout, files ignored by git are not indexed; re-index to purge ones indexed previously.
+
 Re-running `index_repository` is incremental and prunes: files that were deleted, renamed or newly ignored lose their nodes, and Folder nodes with no remaining files are removed. `index_status` returns `head_sha`, `index_sha` and `head_changed`; `stale` is true when HEAD moved since the last index (or the project has not synced for the stale period). Re-run `index_repository` (or the git hooks in `scripts/git-hooks`) to refresh. Index from the main checkout path, not a worktree.
 
 Local model for `SYNAPTREE_SUMMARIZE_ON_INDEX`: in a 36-answer screen of nine Ollama models, `llama3.2:3b-16k` scored 28/36 at 0.8 s/task, one answer behind `llama3.1:8b` (29/36, 6.1 s/task); models under 3B failed every summary task. See [docs/BENCHMARK.md](docs/BENCHMARK.md#local-model-for-summaries-and-review-thinker-role).
@@ -178,7 +180,7 @@ Start the server and open <http://localhost:8787/ui/>. Light and dark themes are
 - **Trace:** a call graph (React + xyflow). Edges animate only for the selected
   node, so the rest stays still. Depth 1-5, SVG (grouped layers) and CSV export, reset button.
 - **Architecture:** counts, languages, layers, entrypoints, hotspots and ADRs, plus a **Tokens saved**
-  card (today's estimated saving, calls, with/without-graph bars and a by-tool table; demo data until an agent has made MCP calls).
+  card (today's estimated saving, calls, files-avoided/replies-sent bars and a by-tool table; demo data until an agent has made MCP calls).
 - **ERD:** pick a saved connection and its stored schema loads from the index. **Sync up** reads the
   database (read-only), **Generate** uses a *local* LLM to infer relationships and group tables
   (grayed out with a tooltip until a local LLM is configured). Every result is saved to the index
@@ -377,13 +379,14 @@ confirmation, plus a per-minute call cap, a daily budget and a timeout. A local 
 generate annotations (`summarize_symbol`), are exempt. All limits are editable in Settings or via
 `set_llm_settings`; the defaults are conservative.
 
-Tokens saved (an estimate): every successful MCP call to `get_code_snippet`, `search_graph`,
-`trace_path` or `get_architecture` records `response` (~4 chars/token of the result) and `baseline`
-(the same estimate for the whole distinct files the result touches, i.e. the files an agent would
-open without the graph; `get_architecture` uses all indexed files). `saved = max(0, baseline -
-response)`. Totals are stored per tool and per day, returned by `get_usage` as
-`savings: {saved, baseline, response, calls, by_tool, history}`, and shown as a "Tokens saved" card
-on the Architecture tab. Failed calls and the admin UI's own REST calls are not counted.
+Tokens saved (an estimate, not a measurement): successful MCP calls to `get_code_snippet`,
+`search_graph` and `trace_path` record reply text actually sent (compact or JSON plus HUD, estimated
+at ~4 chars/token) and a baseline credit for up to the first five distinct result files per call,
+at most 2,000 tokens per file. Each resolved file path is credited once per day across tools and
+calls; `get_architecture` is not counted. Net saved is `max(0, total baseline - total response)`;
+per-tool and history totals use the same rule. `get_usage` returns
+`savings: {day, saved, baseline, response, calls, by_tool, estimate, history}`. Failed calls and
+the admin UI's REST calls are not counted. Older figures from the previous method are no longer shown.
 
 Databases (read-only): `erd_list_connections`, `erd_save_connection`, `erd_delete_connection`,
 `erd_test_connection`, `erd_get_model`, `erd_export`, `erd_ai_generate`, `erd_save_to_index`,

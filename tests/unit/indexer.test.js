@@ -95,3 +95,30 @@ test('(b) renamed file: old qualified_name gone, new present, orphan folder prun
   assert.ok(!db.folders.has('proj.gateway'));
   assert.ok(db.folders.has('proj.router'));
 });
+
+test('gitignored files are skipped and stale indexed nodes are purged', async (t) => {
+  const { execFileSync } = await import('node:child_process');
+  try { execFileSync('git', ['--version'], { stdio: 'ignore' }); } catch { return t.skip('git not on PATH'); }
+  const root = tmp(); const git = (...args) => execFileSync('git', ['-c', 'user.name=test', '-c', 'user.email=t@e', ...args], { cwd: root, stdio: 'ignore' });
+  git('init', '-q');
+  put(root, '.gitignore', 'data/*\n!data/keep.js\ntracked.js\n');
+  put(root, 'data/store.json', '{"x":1}'); put(root, 'data/keep.js', 'export function keep() {}');
+  put(root, 'tracked.js', 'export function tracked() {}');
+  git('add', '.gitignore', 'data/keep.js'); git('add', '-f', 'tracked.js');
+  put(root, 'nested/.gitignore', 'secret.js\n'); fs.mkdirSync(path.join(root, 'nested'), { recursive: true });
+  execFileSync('git', ['init', '-q'], { cwd: path.join(root, 'nested'), stdio: 'ignore' });
+  put(root, 'nested/secret.js', 'export function secret() {}'); put(root, 'nested/ok.js', 'export function ok() {}');
+  const db = pruningDb(); db.files.set('data/store.json', { hash: 'old', nodes: [] });
+  const stats = await indexRepository(db, T, 'proj', root);
+  assert.ok(!db.files.has('data/store.json'), JSON.stringify({ files: [...db.files.keys()], stats })); assert.ok(db.files.has('data/keep.js'));
+  assert.ok(!db.files.has('nested/secret.js')); assert.ok(db.files.has('nested/ok.js')); assert.ok(stats.removed >= 1);
+});
+
+test('an indexed root ignored by its parent repository is still walked', async (t) => {
+  const { execFileSync } = await import('node:child_process');
+  try { execFileSync('git', ['--version'], { stdio: 'ignore' }); } catch { return t.skip('git not on PATH'); }
+  const parent = tmp(); execFileSync('git', ['init', '-q'], { cwd: parent, stdio: 'ignore' });
+  put(parent, '.gitignore', 'child/\n'); const root = path.join(parent, 'child'); put(root, 'a.js', 'export function a() {}');
+  const got = []; for await (const f of walk(root)) got.push(path.basename(f));
+  assert.deepEqual(got, ['a.js']);
+});
