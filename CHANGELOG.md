@@ -42,3 +42,4 @@
 - The plugin launcher looks up the synaptree container by its compose service label (`docker compose ps -q synaptree`) instead of a fixed name. A stale hash-prefixed container no longer breaks the bridge. `SYNAPTREE_CONTAINER` still overrides the lookup.
 - The default data directory is anchored to the repository root, not the process working directory. A server launched from `C:\Windows\System32` no longer fails with `EPERM` creating its store. `SYNAPTREE_DATA_DIR` still overrides it.
 - Incremental indexing rebuilds cross-file links, recovers interrupted relinks and preserves observed calls between surviving nodes.
+- Docker Compose gives the Neo4j container the fixed name `synaptree-neo4j-1`, so it no longer keeps a hash prefix after an interrupted recreate. Run `docker compose up -d neo4j` to apply it; the data volume is kept.
