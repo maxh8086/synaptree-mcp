@@ -10,6 +10,8 @@ import { Llm } from './llm.js';
 import { createMcpServer } from './mcp.js';
 import { createApp } from './server.js';
 import { startDesignWatcher } from './watcher.js';
+import { startAstWatcher } from './ast-watcher.js';
+import { startMemoryWatcher } from './memory-watcher.js';
 import { setupEgmBridge } from '../scripts/setup-egm-bridge.js';
 
 // The project's own .env is authoritative for its NEO4J_* / SYNAPTREE_* keys, so a host process (e.g. an agent
@@ -42,6 +44,19 @@ function applyEgmBridge() {
 // Disable with SYNAPTREE_WATCH=0. Logs go to stderr so stdio transport output stays clean.
 function startBackgroundWatch(ctx) {
   applyEgmBridge();
+  if (process.env.SYNAPTREE_WATCH !== '0' || process.env.SYNAPTREE_AST_WATCH === '1') ctx.astWatchers ||= new Map();
+  if (process.env.SYNAPTREE_AST_WATCH === '1' && ctx.astWatchers) {
+    try {
+      const root = process.cwd();
+      const project = process.env.SYNAPTREE_PROJECT || path.basename(root);
+      const key = `${ctx.tenant.user_id}/${project}`;
+      if (!ctx.astWatchers.has(key)) {
+        const watcher = startAstWatcher(ctx, { root, project });
+        const memoryWatcher = startMemoryWatcher(ctx, { root, project });
+        ctx.astWatchers.set(key, { root, watcher, memoryWatcher });
+      }
+    } catch (err) { console.error(`[synaptree-ast-watch] not started: ${err.message}`); }
+  }
   if (process.env.SYNAPTREE_WATCH === '0') return null;
   try {
     return startDesignWatcher(ctx, { root: process.cwd() });

@@ -10,8 +10,9 @@ agents can see your schema next to your code.
 > I just shipped this project using solely AI coding agents, proof that impact is now defined by the depth of your thought and the clarity of your vision, not just writing lines of code.
 > I'd love your feedback on what I built: [linkedin.com/in/vpavtekar](https://linkedin.com/in/vpavtekar)
 
-**Read-only by design.** The MCP never changes your repository or your source databases. The only thing
-it writes is its own index (graph, annotations, ADRs, saved database schemas).
+**Read-only by default.** The MCP never changes your source code or your source databases. It writes its
+own index (graph, annotations, ADRs, saved database schemas). The one exception inside your repository is
+`synaptree_record_decision`, which adds Markdown files under `.synaptree/memory/`.
 
 ## What's new
 
@@ -19,6 +20,7 @@ Changes under Unreleased in [CHANGELOG.md](CHANGELOG.md).
 
 | Feature | What it does | Benefit |
 | --- | --- | --- |
+| [Code graph and semantic memory](#code-graph-and-semantic-memory) | Maps JavaScript and TypeScript calls and imports, and searches recorded decisions by meaning and code relationships, with embeddings computed on the CPU. | An agent finds the decisions that apply to the code it is about to change, without an external embedding service. |
 | Orphan gate, decision scope and doc-to-decision links | Blocks entering `implementation` while a decision is PENDING, a doc is unlinked or `needs_review`, a doc-scoped decision has no linked doc, or a leaf doc has no ledger tasks. | Loose ends are caught before implementation starts. |
 | `get_scoped_node` | Returns one doc, task or decision with its direct constraints and the project-wide decisions, capped at about 12 KB. | A subagent gets only the context it needs, not the whole plan. |
 | `claim_task` and ledger claims | Gives a task to one agent for a lease (default 15 minutes). `manage_ledger` `force: true` with a `reason` overrides ownership and writes an audited `ledger_forced` event. | Cooperating agents do not work the same task, and overrides leave a record. |
@@ -96,6 +98,9 @@ SYNAPTREE_DATA_DIR             ./data                   Settings, usage and save
 SYNAPTREE_GRAMMARS_DIR         (none)                   Extra tree-sitter-<name>.wasm grammars
 SYNAPTREE_SUMMARIZE_ON_INDEX   off                      Local LLM writes summaries after indexing
 SYNAPTREE_SUMMARIZE_LIMIT      25                       Max symbols summarised per run
+SYNAPTREE_AST_WATCH            off                      Set to 1 to watch the start folder for code and memory changes
+SYNAPTREE_MODEL_DIR            <data dir>/models        Embedding model cache
+SYNAPTREE_EMBED_DTYPE          q8                       Embedding model precision
 SYNAPTREE_IGNORE              (none)                   Extra ignore entries, comma separated (see below)
 SYNAPTREE_PROJECT             folder basename          Project name the EGM watcher writes under (see EGM linkup)
 SYNAPTREE_WATCH               on                       Set to 0 to disable the docs/designs watcher
@@ -362,6 +367,9 @@ Indexing and graph: `index_repository`, `list_projects`, `index_status`, `snooze
 (`synaptree-export/1`; embeddings and tenant ids are stripped). `import_graph` loads that JSON into
 any project name, validating labels and edge types first. Use it to back up, move or share an index.
 
+Code graph and memory: `synaptree_map_codebase`, `synaptree_record_decision`, `synaptree_search_memory`
+(see [Code graph and semantic memory](#code-graph-and-semantic-memory)).
+
 LLM: `estimate_cost`, `ask_flow`, `summarize_symbol`, `get_llm_settings`, `set_llm_settings`,
 `get_usage`. Most calls arrive through MCP from the Claude or Codex chat. Guardrails apply only to a
 paid remote API source: asks under 50k tokens run, 50k-100k need approval, above 100k need a strong
@@ -382,6 +390,33 @@ Databases (read-only): `erd_list_connections`, `erd_save_connection`, `erd_delet
 `list_db_schemas`, `delete_db_schema`, `get_db_schema`, `get_table_relationships`. NoSQL schemas
 are sampled and depth/field-limited, and are reported as truncated when limits apply. Only names,
 types and flags are stored, never row values.
+
+## Code graph and semantic memory
+
+This is a second graph beside the Tree-sitter index, held in `ASTNode` and `SemanticNode` nodes.
+
+| Tool | Arguments | Result |
+| --- | --- | --- |
+| `synaptree_map_codebase` | `targetPath`, optional `project` (default: folder name) | Parses `.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.mts` and `.cts` files, links them with `IMPORTS`, `EXPORTS`, `IMPLEMENTS` and `CALLS`, and watches the folder for changes. |
+| `synaptree_record_decision` | `title`, `content`, `relatedComponents`, optional `project` | Writes `.synaptree/memory/<time>-<title>.md`, embeds it and links it to the named symbols. Names that match nothing are returned as `unresolved`. |
+| `synaptree_search_memory` | `query`, `targetComponentName`, optional `project`, `limit` (1-20, default 5) | Returns note chunks ranked by similarity, with a bonus for notes linked within two relationships of the target. |
+
+Setup:
+
+```bash
+npm run graph:setup                    # constraints and the vector index
+npm run graph:ingest -- <path> <name>  # optional: map a folder from the command line
+```
+
+- Needs Neo4j 5.26 or later; Community Edition is enough.
+- The first embedding downloads about 35 MB from huggingface.co into `<data dir>/models`. Later runs are local.
+- Embeddings run on the CPU.
+- A note is a Markdown file with front matter (`title`, `related`, `created`). You can edit it by hand; the watcher re-indexes it.
+- If another vector index already covers `SemanticNode.embedding`, Neo4j skips creating `semantic_memory_index`. The server logs a warning; drop the other index yourself and run `npm run graph:setup`.
+
+Limits: call linking is static and heuristic, so dynamic calls are missed. Files over 1 MB are skipped by the watchers.
+
+Docker: `docker-compose.yml` mounts the workspace read-only, so `synaptree_record_decision` cannot write there, and local embeddings are not yet verified inside the image.
 
 ## Guardrails: decisions, doc links, phase gate, ledger
 

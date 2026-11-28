@@ -12,7 +12,7 @@ export const EDGE_TYPES = [
   'IMPORTS', 'CALLS', 'CALL_REFERENCE', 'USAGE', 'IMPLEMENTS', 'INHERITS', 'HANDLES',
   'CONFIGURES', 'WRITES', 'MEMBER_OF', 'TESTS', 'USES_TYPE', 'FILE_CHANGES_WITH',
   'HTTP_CALLS', 'ASYNC_CALLS', 'EMITS', 'LISTENS_ON', 'DATA_FLOWS', 'SIMILAR_TO',
-  'SEMANTICALLY_RELATED',
+  'SEMANTICALLY_RELATED', 'HAS_DOC',
 ];
 
 // Edge types the indexer/linker actually emit today. The rest of EDGE_TYPES is the spec's closed
@@ -44,6 +44,14 @@ export const INDEX_NAMES = {
 };
 
 export const EMBEDDING_DIMS = 1536;
+
+export const AST_LABEL = 'ASTNode';
+export const SEMANTIC_LABEL = 'SemanticNode';
+export const SEMANTIC_DIMS = 384;
+export const SEMANTIC_VECTOR_INDEX = 'semantic_memory_index';
+export const AST_EDGES = ['IMPORTS', 'EXPORTS', 'IMPLEMENTS', 'CALLS'];
+export const HAS_DOC = 'HAS_DOC';
+export const MEMORY_PATH_EDGES = ['IMPORTS', 'EXPORTS', 'IMPLEMENTS', 'CALLS'];
 
 export const DEFAULT_IGNORE_DIRS = [
   'node_modules', '.git', 'dist', 'build', '.venv', 'venv', '__pycache__', 'target',
