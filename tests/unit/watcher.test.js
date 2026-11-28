@@ -29,7 +29,7 @@ test('isHiddenPath ignores dot segments below the watched dir only', () => {
 function fakeDb() {
   const calls = { deleteFile: [], pruneFolders: [] };
   return {
-    calls,
+    calls, staleRefs: async () => new Set(), relink: async () => null,
     async deleteFile(t, rel) { calls.deleteFile.push({ t, rel }); },
     async pruneFolders(t, keep) { calls.pruneFolders.push({ t, keep: [...keep] }); },
     async fileHashes() { return new Map([['docs/designs/a.md', 'h']]); },
@@ -93,6 +93,7 @@ test('upsert skips a gitignored design file', async () => {
 test('events are applied one at a time, and a failure does not stop the queue', async () => {
   const order = [];
   const db = fakeDb();
+  db.fileHashes = async () => new Map([['docs/designs/bad.md', 'h'], ['docs/designs/ok.md', 'h']]);
   db.deleteFile = async (t, rel) => {
     order.push(`start:${rel}`);
     await new Promise((r) => setTimeout(r, 10));

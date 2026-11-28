@@ -1,5 +1,5 @@
 import neo4j from 'neo4j-driver';
-import { ROOT_LABEL, INDEX_NAMES, EMBEDDING_DIMS, NODE_LABELS, MANIFEST_LABEL, assertLabel, assertEdge } from './constants.js';
+import { ROOT_LABEL, INDEX_NAMES, EMBEDDING_DIMS, NODE_LABELS, REFS_VERSION, RELINK_TYPES, currentRefs, MANIFEST_LABEL, assertLabel, assertEdge } from './constants.js';
 import { AST_LABEL, SEMANTIC_LABEL } from './constants.js';
 import { initGraphRagSchema } from './graphrag-schema.js';
 
@@ -9,6 +9,15 @@ const BATCH = 500;
 const chunks = (a, n = BATCH) => Array.from({ length: Math.ceil(a.length / n) }, (_, i) => a.slice(i * n, (i + 1) * n));
 const num = (v) => (neo4j.isInt(v) ? v.toNumber() : v);
 const plain = (o) => Object.fromEntries(Object.entries(o).map(([k, v]) => [k, num(v)]));
+
+const STATE = '(s:ProjectIndexState {user_id:$u, repo_name:$r})';
+const params = (t) => ({ u: t.user_id, r: t.repo_name });
+const advance = (tx, t) => tx.run(`MERGE ${STATE} ON CREATE SET s.linked_seq = 0
+  SET s.write_seq = coalesce(s.write_seq, 0) + 1`, params(t));
+const NAMES = `MATCH (n:${ROOT_LABEL} {user_id:$u, repo_name:$r}) WHERE NOT n:File AND NOT n:Folder AND NOT n:Project
+  RETURN n.qualified_name AS qualified_name, n.name AS name, n.file_path AS file_path, labels(n) AS labels`;
+const nameRows = (rows) => rows.map((x) => ({ ...x, label: x.labels.find((l) => NODE_LABELS.includes(l)) ?? 'Function',
+  owner: x.qualified_name.split('.').slice(-2, -1)[0] }));
 
 export class Db {
   constructor(cfg) {
@@ -24,6 +33,7 @@ export class Db {
 
   async init() {
     const w = (q) => this.run(q, {}, { write: true });
+    await w(`CREATE CONSTRAINT project_index_key IF NOT EXISTS FOR (s:ProjectIndexState) REQUIRE (s.user_id, s.repo_name) IS UNIQUE`);
     await w(`CREATE CONSTRAINT manifest_key IF NOT EXISTS FOR (n:${MANIFEST_LABEL}) REQUIRE (n.user_id, n.repo_name, n.id) IS UNIQUE`);
     await w(`CREATE CONSTRAINT ${INDEX_NAMES.constraint ?? 'unique_code_entity'} IF NOT EXISTS FOR (n:${ROOT_LABEL}) REQUIRE (n.user_id, n.repo_name, n.qualified_name) IS UNIQUE`);
     await w(`CREATE INDEX code_file_idx IF NOT EXISTS FOR (n:${ROOT_LABEL}) ON (n.user_id, n.repo_name, n.file_path)`);
@@ -40,6 +50,7 @@ export class Db {
     const s = this.driver.session({ database: this.database });
     try {
       await s.executeWrite(async (tx) => {
+        await advance(tx, t);
         await tx.run(`MATCH (n:${ROOT_LABEL} {user_id:$u, repo_name:$r, file_path:$f}) DETACH DELETE n`, { u: t.user_id, r: t.repo_name, f: file });
         await this._writeNodes(tx, t, nodes);
         await this._writeEdges(tx, t, edges);
@@ -69,8 +80,9 @@ export class Db {
           `UNWIND $rows AS row
            MATCH (a:${ROOT_LABEL} {user_id:$u, repo_name:$r, qualified_name:row.from})
            MATCH (b:${ROOT_LABEL} {user_id:$u, repo_name:$r, qualified_name:row.to})
-           MERGE (a)-[e:${type}]->(b) SET e.line = row.line, e.ambiguous = row.ambiguous`,
-          { u: t.user_id, r: t.repo_name, rows: part.map((e) => ({ from: e.from, to: e.to, line: e.line ?? null, ambiguous: e.ambiguous ?? false })) });
+           MERGE (a)-[e:${type}]->(b) SET e.line = row.line, e.lines = row.lines, e.ambiguous = row.ambiguous
+           FOREACH (_ IN CASE WHEN row.observed THEN [1] ELSE [] END | SET e.observed = true)`,
+          { u: t.user_id, r: t.repo_name, rows: part.map((e) => ({ from: e.from, to: e.to, line: e.line ?? null, lines: e.lines ?? null, observed: e.observed === true, ambiguous: e.ambiguous ?? false })) });
       }
     }
   }
@@ -142,7 +154,20 @@ export class Db {
 
   async importGraph(t, nodes, edges) {
     const s = this.driver.session({ database: this.database });
-    try { await s.executeWrite(async (tx) => { await this._writeNodes(tx, t, nodes); await this._writeEdges(tx, t, edges); }); } finally { await s.close(); }
+    try {
+      await s.executeWrite(async (tx) => {
+        await advance(tx, t);
+        await this._writeNodes(tx, t, nodes);
+        await this._writeEdges(tx, t, edges);
+      });
+    } finally { await s.close(); }
+  }
+
+  async observeCalls(t, edges) {
+    return this.run(`UNWIND $edges AS row
+      MATCH (a:${ROOT_LABEL} {user_id:$u, repo_name:$r, qualified_name:row.from})
+      MATCH (b:${ROOT_LABEL} {user_id:$u, repo_name:$r, qualified_name:row.to})
+      MERGE (a)-[e:CALLS]->(b) ON CREATE SET e.observed = true`, { ...params(t), edges }, { write: true });
   }
 
   async writeEdges(t, edges) {
@@ -184,7 +209,13 @@ export class Db {
   }
 
   async deleteFile(t, file) {
-    return this.run(`MATCH (n:${ROOT_LABEL} {user_id:$u, repo_name:$r, file_path:$f}) DETACH DELETE n`, { u: t.user_id, r: t.repo_name, f: file }, { write: true });
+    const s = this.driver.session({ database: this.database });
+    try {
+      await s.executeWrite(async (tx) => {
+        await advance(tx, t);
+        await tx.run(`MATCH (n:${ROOT_LABEL} {user_id:$u, repo_name:$r, file_path:$f}) DETACH DELETE n`, { ...params(t), f: file });
+      });
+    } finally { await s.close(); }
   }
 
   // Structural nodes (Project/Folder) have no file_path, so remove them only when nothing else references the repo.
@@ -202,6 +233,7 @@ export class Db {
         { u: t.user_id, r: t.repo_name }, { write: true });
       if (!d) break;
     }
+    await this.run(`MATCH ${STATE} DELETE s`, params(t), { write: true });
     return c;
   }
 
@@ -217,12 +249,41 @@ export class Db {
     return new Map(rows.map((x) => [x.p, x.h]));
   }
 
-  async nameIndex(t) {
-    return this.run(
-      `MATCH (n:${ROOT_LABEL} {user_id:$u, repo_name:$r}) WHERE NOT n:File AND NOT n:Folder AND NOT n:Project
-       RETURN n.qualified_name AS qualified_name, n.name AS name, n.file_path AS file_path, labels(n) AS labels`,
-      { u: t.user_id, r: t.repo_name })
-      .then((rows) => rows.map((x) => ({ ...x, label: x.labels.find((l) => NODE_LABELS.includes(l)) ?? 'Function', owner: x.qualified_name.split('.').slice(-2, -1)[0] })));
+  async staleRefs(t) {
+    // The indexer writes the version first. Parse only legacy or noncanonical rows.
+    const rows = await this.run(`MATCH (f:File {user_id:$u, repo_name:$r})
+      WHERE f.refs IS NULL OR NOT (f.refs STARTS WITH $prefix)
+      RETURN f.file_path AS path, f.refs AS refs`, { ...params(t), prefix: '{"v":' + REFS_VERSION + ',' });
+    return new Set(rows.filter((f) => !currentRefs(f.refs)).map((f) => f.path));
+  }
+
+  async nameIndex(t) { return nameRows(await this.run(NAMES, params(t))); }
+
+  async relink(t, build) {
+    const p = params(t);
+    const dirty = await this.run(`MATCH ${STATE} WHERE s.write_seq <> s.linked_seq RETURN true AS dirty`, p);
+    if (!dirty.length) return null;
+    const session = this.driver.session({ database: this.database });
+    try {
+      return await session.executeWrite(async (tx) => {
+        await tx.run(`MATCH ${STATE} SET s.lock = true`, p);
+        const state = await tx.run(`MATCH ${STATE} RETURN s.write_seq AS seq, s.linked_seq AS linked`, p);
+        const row = state.records[0];
+        if (!row || num(row.get('seq')) === num(row.get('linked'))) return null;
+        const read = async (q) => (await tx.run(q, p)).records.map((r) => r.toObject());
+        const files = await read(`MATCH (f:CodeNode:File {user_id:$u, repo_name:$r})
+          RETURN f.qualified_name AS qualified_name, f.file_path AS file_path, f.refs AS refs`);
+        const edges = build(files, nameRows(await read(NAMES)));
+        const paths = files.filter((f) => currentRefs(f.refs)).map((f) => f.file_path);
+        await tx.run(`UNWIND $paths AS path MATCH (n:${ROOT_LABEL} {user_id:$u, repo_name:$r, file_path:path})
+          MATCH (n)-[e:${RELINK_TYPES.join('|')}]->()
+          FOREACH (_ IN CASE WHEN coalesce(e.observed,false) THEN [1] ELSE [] END | REMOVE e.line, e.lines, e.ambiguous)
+          FOREACH (_ IN CASE WHEN coalesce(e.observed,false) THEN [] ELSE [1] END | DELETE e)`, { ...p, paths });
+        await this._writeEdges(tx, t, edges);
+        await tx.run(`MATCH ${STATE} SET s.linked_seq = $seq`, { ...p, seq: row.get('seq') });
+        return edges.length;
+      });
+    } finally { await session.close(); }
   }
 
   async close() { await this.driver.close(); }

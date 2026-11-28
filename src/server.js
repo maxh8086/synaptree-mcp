@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
 import { createMcpServer, runTool } from './mcp.js';
-import { indexFiles } from './indexer.js';
+import { applyChanges, indexFiles } from './indexer.js';
 import { setMeta } from './tools.js';
 
 // Edges that describe runtime flow; structural edges (DEFINES, MEMBER_OF…) would only clutter a trace.
@@ -150,7 +150,7 @@ export function createApp(ctx) {
     if (!repo_name || !file_path) { const e = new Error('repo_name and file_path are required'); e.status = 400; throw e; }
     if (file_path.includes('..') || path.isAbsolute(file_path)) { const e = new Error('file_path must be repo-relative'); e.status = 400; throw e; }
     const t = { user_id: ctx.tenant.user_id, repo_name };
-    if (deleted) { await ctx.db.deleteFile(t, file_path); return { removed: 1 }; }
+    if (deleted) { await applyChanges(ctx.db, t, repo_name, [], [file_path]); return { removed: 1 }; }
     if (typeof source !== 'string') { const e = new Error('source is required'); e.status = 400; throw e; }
     const stats = await indexFiles(ctx.db, t, repo_name, [{ rel: file_path, source, hash }], { force: false, grammarsDir: ctx.cfg.grammarsDir });
     setMeta(ctx, repo_name, { last_sync: Date.now() });

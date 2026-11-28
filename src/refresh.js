@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import { DEFAULT_IGNORE_DIRS } from './constants.js';
 import { git } from './git.js';
-import { indexRepository } from './indexer.js';
+import { applyChanges, indexRepository } from './indexer.js';
 import { makeEmbedder } from './llm.js';
 
 export class HttpError extends Error {
@@ -15,10 +15,13 @@ export const headSha = async (root) => (await git(root, ['rev-parse', 'HEAD']))?
 
 export async function refreshIndex(ctx, project, { root, force } = {}) {
   root ??= meta(ctx, project).root;
-  if (!root) return { refreshed: false, reason: 'push_only' };
+  const t = { user_id: ctx.tenant.user_id, repo_name: project };
+  if (!root) {
+    await applyChanges(ctx.db, t, project, [], []);
+    return { refreshed: false, reason: 'push_only' };
+  }
   const st = await fs.stat(root).catch(() => null);
   if (!st?.isDirectory()) throw new HttpError(400, `root_path is not a directory: ${root}`);
-  const t = { user_id: ctx.tenant.user_id, repo_name: project };
   const stats = await indexRepository(ctx.db, t, project, root, {
     force, grammarsDir: ctx.cfg.grammarsDir, embed: makeEmbedder(ctx.cfg, ctx.db), ignore: [...DEFAULT_IGNORE_DIRS, ...(ctx.cfg.ignore ?? [])],
   });

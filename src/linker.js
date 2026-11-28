@@ -108,6 +108,7 @@ export function linkRefs(pending, index) {
       const owned = cands.filter((c) => c.owner === r.recv);
       if (owned.length) cands = owned;
     }
+    cands = [...cands].sort((a, b) => a.qualified_name < b.qualified_name ? -1 : a.qualified_name > b.qualified_name ? 1 : 0);
     if (r.exact) { cands.slice(0, MAX_AMBIGUOUS).forEach((c) => push('USAGE', r.fromQn, c.qualified_name, r.line)); continue; }
     if (cands.length > 1) { cands.slice(0, MAX_AMBIGUOUS).forEach((c) => push('USAGE', r.fromQn, c.qualified_name, r.line, { ambiguous: true })); continue; }
     const c = cands[0];
@@ -120,6 +121,16 @@ export function linkRefs(pending, index) {
 
 export function dedupe(edges) {
   const m = new Map();
-  for (const e of edges) { const k = `${e.type}|${e.from}|${e.to}`; if (!m.has(k)) m.set(k, e); }
+  for (const e of edges) {
+    const key = JSON.stringify([e.type, e.from, e.to]);
+    const merged = m.get(key) ?? { ...e };
+    const lines = [...new Set([...(merged.lines ?? []), ...(e.lines ?? []), e.line].filter(Number.isInteger))];
+    if (lines.length) {
+      merged.lines = lines.sort((a, b) => a - b).slice(0, 5);
+      merged.line = merged.lines[0];
+    }
+    if (e.ambiguous) merged.ambiguous = true;
+    m.set(key, merged);
+  }
   return [...m.values()];
 }

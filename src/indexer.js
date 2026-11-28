@@ -5,7 +5,7 @@ import { langForFile } from './langs.js';
 import { parseSource } from './parser.js';
 import { extractTree, extractLite, extractResource, extractMarkdown } from './extract.js';
 import { buildFile, linkRefs, NameIndex, resolveImports } from './linker.js';
-import { DEFAULT_IGNORE_DIRS } from './constants.js';
+import { DEFAULT_IGNORE_DIRS, REFS_VERSION, currentRefs } from './constants.js';
 import { ignoredPaths } from './gitignore.js';
 
 const MAX_BYTES = 1_000_000;
@@ -61,42 +61,81 @@ export async function extractSource(filePath, source, grammarsDir) {
   return tree ? extractTree(tree, source, cfg) : null;
 }
 
-// Index a set of files for one tenant. `files` are {rel, source}; unchanged sha256 values are skipped unless force.
-export async function indexFiles(db, t, project, files, { force = false, grammarsDir, embed, maxSource = 8192 } = {}) {
-  const known = force ? new Map() : await db.fileHashes(t);
+const runs = new Map();
+function runProject(t, work) {
+  const key = JSON.stringify([t.user_id, t.repo_name]);
+  const prev = runs.get(key) ?? Promise.resolve();
+  const run = prev.catch(() => {}).then(work);
+  runs.set(key, run);
+  return run.finally(() => { if (runs.get(key) === run) runs.delete(key); });
+}
+
+function buildLinks(files, names) {
+  const index = new NameIndex(names);
+  const paths = new Map(files.map((f) => [f.file_path, f.qualified_name]));
+  const edges = [];
+  for (const f of [...files].sort((a, b) => a.file_path < b.file_path ? -1 : a.file_path > b.file_path ? 1 : 0)) {
+    const refs = currentRefs(f.refs);
+    if (!refs) continue;
+    edges.push(...linkRefs(refs.pending, index));
+    for (const path of resolveImports(f.file_path, refs.imports, paths)) {
+      edges.push({ type: 'IMPORTS', from: f.qualified_name, to: paths.get(path) });
+    }
+  }
+  return edges;
+}
+
+function enqueueChanges(db, t, project, files, removals, opts = {}) {
+  return runProject(t, () => applyChanges(db, t, project, files, removals, opts));
+}
+
+export { enqueueChanges as applyChanges };
+
+export function indexFiles(db, t, project, files, opts) {
+  return enqueueChanges(db, t, project, files, [], opts);
+}
+
+async function applyChanges(db, t, project, files, removals, { force, grammarsDir, embed, maxSource = 8192, prune }, known) {
+  known ??= files.length || removals.length ? await db.fileHashes(t) : new Map();
+  const stale = !force && files.length ? await db.staleRefs(t) : new Set();
   const stats = { indexed: 0, skipped: 0, failed: 0, errors: [] };
   const built = [];
   for (const { rel, source, ast, hash: given } of files) {
     const hash = given ?? sha256(source ?? JSON.stringify(ast));
-    if (known.get(rel) === hash) { stats.skipped++; continue; }
+    if (!force && known.get(rel) === hash && !stale.has(rel)) { stats.skipped++; continue; }
     try {
       const x = ast ?? await extractSource(rel, source, grammarsDir);
       if (!x) { stats.skipped++; continue; }
       const f = buildFile(project, rel, x, { lang: langForFile(rel)?.id ?? '', source, maxSource });
-      f.nodes.find((n) => n.label === 'File').sha256 = hash;
+      const file = f.nodes.find((n) => n.label === 'File');
+      file.sha256 = hash;
+      file.refs = JSON.stringify({ v: REFS_VERSION, pending: f.pending, imports: f.imports });
       await db.replaceFile(t, rel, f.nodes, f.edges);
       built.push(f);
       stats.indexed++;
     } catch (err) { stats.failed++; stats.errors.push(`${rel}: ${err.message}`.slice(0, 200)); }
   }
-  if (built.length) {
-    const index = new NameIndex(await db.nameIndex(t));
-    const allFiles = new Set((await db.fileHashes(t)).keys());
-    const edges = [];
-    for (const f of built) {
-      edges.push(...linkRefs(f.pending, index));
-      for (const target of resolveImports(f.filePath, f.imports, allFiles)) {
-        edges.push({ type: 'IMPORTS', from: f.fileQn, to: `${project}.${target}`, line: null });
-      }
+  const deleted = removals.filter((rel) => known.has(rel));
+  for (const rel of deleted) await db.deleteFile(t, rel);
+  const links = await db.relink(t, buildLinks);
+  if (links !== null) stats.links = links;
+  if (prune && (links !== null || built.length || deleted.length)) {
+    const keep = new Set([project]);
+    for (const rel of (await db.fileHashes(t)).keys()) {
+      let acc = project;
+      for (const seg of rel.split('/').slice(0, -1)) keep.add((acc = `${acc}.${seg}`));
     }
-    await db.writeEdges(t, edges);
-    stats.links = edges.length;
-    if (embed) embed(t, built).catch(() => {});
+    await db.pruneFolders?.(t, keep);
   }
+  if (embed && built.length) embed(t, built).catch(() => {});
   return stats;
 }
 
-export async function indexRepository(db, t, project, root, opts = {}) {
+export function indexRepository(db, t, project, root, opts = {}) {
+  return runProject(t, () => indexDisk(db, t, project, root, opts));
+}
+
+async function indexDisk(db, t, project, root, opts) {
   const files = [];
   let listed = 0, readErrors = 0, firstError;
   const onError = (rel, err) => {
@@ -111,24 +150,14 @@ export async function indexRepository(db, t, project, root, opts = {}) {
       files.push({ rel, source: await fs.readFile(full, 'utf8') });
     } catch (err) { onError(rel, err); }
   }
-  const stats = await indexFiles(db, t, project, files, opts);
   const known = await db.fileHashes(t);
+  let reason;
   if (readErrors || (!listed && known.size)) {
-    const reason = readErrors ? `${readErrors} read error${readErrors === 1 ? '' : 's'} (${firstError})` : `no files found, but the index has ${known.size}`;
-    return { ...stats, removed: 0, files: files.length, not_removed: `nothing deleted: ${reason}`.slice(0, 200) };
+    reason = readErrors ? `${readErrors} read error${readErrors === 1 ? '' : 's'} (${firstError})` : `no files found, but the index has ${known.size}`;
   }
-  // Files that disappeared since the last run are purged.
   const present = new Set(files.map((f) => f.rel));
-  let removed = 0;
-  for (const p of known.keys()) if (!present.has(p)) { await db.deleteFile(t, p); removed++; }
-  // Folder nodes have no file_path, so drop the ones no surviving file lives under.
-  if (typeof db.pruneFolders === 'function') {
-    const keep = new Set([project]);
-    for (const rel of present) {
-      let acc = project;
-      for (const seg of rel.split('/').slice(0, -1)) keep.add((acc = `${acc}.${seg}`));
-    }
-    await db.pruneFolders(t, keep);
-  }
-  return { ...stats, removed, files: files.length };
+  const removals = reason ? [] : [...known.keys()].filter((p) => !present.has(p));
+  const stats = await applyChanges(db, t, project, files, removals, { ...opts, prune: !reason }, known);
+  if (reason) stats.not_removed = (`nothing deleted: ${reason}`).slice(0, 200);
+  return { ...stats, removed: removals.length, files: files.length };
 }

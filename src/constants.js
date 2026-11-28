@@ -25,10 +25,16 @@ export const PRODUCED_EDGE_TYPES = [
 ];
 
 // Edge types the Pass 2 linker (re)computes from stored per-file references.
-export const LINK_EDGE_TYPES = [
+export const REFS_VERSION = 1;
+export const RELINK_TYPES = [
   'IMPORTS', 'CALLS', 'CALL_REFERENCE', 'USAGE', 'IMPLEMENTS', 'INHERITS',
-  'USES_TYPE', 'HANDLES', 'TESTS',
+  'USES_TYPE',
 ];
+
+export function currentRefs(raw) {
+  try { const refs = JSON.parse(raw); return refs?.v === REFS_VERSION ? refs : null; }
+  catch { return null; }
+}
 
 // Edge types a file's own structure produces; purged together with the file's nodes.
 export const STRUCTURE_EDGE_TYPES = [

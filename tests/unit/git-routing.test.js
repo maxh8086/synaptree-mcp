@@ -34,7 +34,8 @@ function fakeDb(overrides = {}) {
     async fileHashes() { return new Map(files); },
     async replaceFile(_t, file, nodes) { files.set(file, nodes.find((n) => n.label === 'File')?.sha256 ?? null); },
     async nameIndex() { return []; },
-    async writeEdges() {},
+    async staleRefs() { return new Set(); },
+    async relink() { return null; },
     async deleteFile(_t, file) { files.delete(file); },
     ...overrides,
   };
@@ -148,12 +149,13 @@ test('get_code_snippet returns code without CR for a CRLF source file', async ()
   const { ctx } = makeCtx(db);
   setMeta(ctx, 'proj', { root: dir });
 
-  // Disk fallback (no stored source).
+  // Read the CRLF file from disk.
   const fromDisk = await runTool(ctx, 'get_code_snippet', { project: 'proj', qualified_name: 'proj.c.greet' });
   assert.ok(!fromDisk.code.includes('\r'));
   assert.match(fromDisk.code, /return 1;/);
 
-  // Stored source that itself contains CRLF.
+  // Fall back when the file disappears.
+  fs.unlinkSync(path.join(dir, 'c.js'));
   node.source = 'function greet() {\r\n  return 2;\r\n}';
   const fromStore = await runTool(ctx, 'get_code_snippet', { project: 'proj', qualified_name: 'proj.c.greet' });
   assert.ok(!fromStore.code.includes('\r'));

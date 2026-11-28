@@ -1,19 +1,54 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { runTool } from '../../src/mcp.js';
+import { REFS_VERSION, RELINK_TYPES } from '../../src/constants.js';
 import { indexFiles, sha256 } from '../../src/indexer.js';
 
 // In-memory stand-in for Db: records writes so incremental behaviour can be asserted without Neo4j.
 const fakeDb = () => {
   const files = new Map();
   const edges = [];
+  let written = 0, linked = 0;
+  const detach = (rel) => {
+    const gone = new Set(files.get(rel)?.nodes.filter((n) => n.file_path === rel).map((n) => n.qualified_name));
+    for (let i = edges.length - 1; i >= 0; i--) if (gone.has(edges[i].from) || gone.has(edges[i].to)) edges.splice(i, 1);
+    files.delete(rel);
+  };
+  const fileRows = () => [...files.values()].flatMap((f) => f.nodes.filter((n) => n.label === 'File'));
+  const current = (f) => JSON.parse(f.refs ?? '{}').v === REFS_VERSION;
   return {
     files, edges,
+    async observeCalls(t, rows) {
+      for (const {from, to} of rows) {
+        if (!edges.some((e) => e.type === 'CALLS' && e.from === from && e.to === to)) edges.push({type:'CALLS', from, to, observed:true});
+      }
+    },
     fileHashes: async () => new Map([...files].map(([p, v]) => [p, v.hash])),
-    replaceFile: async (t, rel, nodes) => { files.set(rel, { hash: nodes.find((n) => n.label === 'File').sha256, nodes }); },
-    nameIndex: async () => [...files.values()].flatMap((f) => f.nodes)
-      .filter((n) => !['File', 'Folder', 'Project'].includes(n.label))
-      .map((n) => ({ ...n, owner: n.qualified_name.split('.').slice(-2, -1)[0] })),
-    writeEdges: async (t, e) => { edges.push(...e); },
+    staleRefs: async () => new Set(fileRows().filter((f) => !current(f)).map((f) => f.file_path)),
+    replaceFile: async (t, rel, nodes, structural = []) => {
+      detach(rel); written++;
+      files.set(rel, { hash: nodes.find((n) => n.label === 'File').sha256, nodes });
+      edges.push(...structural);
+    },
+    deleteFile: async (t, rel) => { detach(rel); written++; },
+    nameIndex: async () => [...files.values()].flatMap((f) => f.nodes).filter((n) => !['File', 'Folder', 'Project'].includes(n.label)),
+    async relink(t, build) {
+      if (written === linked) return null;
+      const rows = fileRows(), paths = new Set(rows.filter(current).map((n) => n.file_path));
+      const owners = new Set([...files.values()].flatMap((f) => f.nodes.filter((n) => paths.has(n.file_path)).map((n) => n.qualified_name)));
+      const fresh = build(rows, await this.nameIndex());
+      for (let i = edges.length - 1; i >= 0; i--) {
+        const e = edges[i];
+        if (!owners.has(e.from) || !RELINK_TYPES.includes(e.type)) continue;
+        if (e.observed) { delete e.line; delete e.lines; delete e.ambiguous; } else edges.splice(i, 1);
+      }
+      for (const e of fresh) {
+        const old = edges.find((x) => x.from === e.from && x.to === e.to && x.type === e.type);
+        if (old) Object.assign(old, e); else edges.push(e);
+      }
+      linked = written;
+      return fresh.length;
+    },
   };
 };
 const T = { user_id: 'u', repo_name: 'proj' };
@@ -51,7 +86,6 @@ const pruningDb = () => {
   db.folders = new Set();
   const base = db.replaceFile;
   db.replaceFile = async (t, rel, nodes) => { await base(t, rel, nodes); for (const n of nodes) if (n.label === 'Folder') db.folders.add(n.qualified_name); };
-  db.deleteFile = async (t, rel) => { db.files.delete(rel); };
   db.pruneFolders = async (t, keep) => { for (const q of [...db.folders]) if (!keep.has(q)) db.folders.delete(q); };
   db.deleteByPrefix = async (t, prefix) => {
     for (const [p] of [...db.files]) if (p === prefix || p.startsWith(prefix + '/')) db.files.delete(p);
@@ -160,4 +194,112 @@ test('an indexed root ignored by its parent repository is still walked', async (
   put(parent, '.gitignore', 'child/\n'); const root = path.join(parent, 'child'); put(root, 'a.js', 'export function a() {}');
   const got = []; for await (const f of walk(root)) got.push(path.basename(f));
   assert.deepEqual(got, ['a.js']);
+});
+
+const push = (db, files, opts) => indexFiles(db, T, 'proj', files, opts);
+const def = (rel, name) => ({ rel, source: 'export function ' + name + '() {}' });
+const caller = { rel: 'src/c.js', source: 'import "./a";\nfunction caller(){\nf();\ng();\n}' };
+const staticEdges = (db) => db.edges.filter((e) => ['CALLS','USAGE','IMPORTS'].includes(e.type)).sort((a,b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
+
+test('incremental calls and nested imports match full rebuilds through additions and deletions', async () => {
+  const db = fakeDb(), a = def('src/a.js', 'f'), b = def('src/b.js','g');
+  const check = async (files) => {
+    const full = fakeDb(); await push(full, files, { force: true });
+    assert.deepEqual(staticEdges(db), staticEdges(full));
+  };
+  await push(db, [caller, a]);
+  await push(db, [b, { ...a, source: a.source + ' ' }]);
+  await check([a,b,caller]);
+  assert.deepEqual(staticEdges(db).map((e) => e.to).sort(), ['proj.src.a.f','proj.src.a.js','proj.src.b.g']);
+  const renamed = def(b.rel,'h'); await push(db,[renamed]); await check([a,renamed,caller]);
+  const { applyChanges } = await import('../../src/indexer.js');
+  await applyChanges(db,T,'proj',[],[a.rel]); await check([renamed,caller]);
+});
+
+test('failed relink retries on identical content, clean run does no writes', async () => {
+  const db = fakeDb(), original = db.relink;
+  db.relink = async () => { throw Error('interrupted'); };
+  const files = [caller, def('src/a.js','f')];
+  await assert.rejects(push(db,files), /interrupted/);
+  db.relink = original;
+  assert.equal((await push(db,files)).links, 2);
+  assert.deepEqual(await push(db,files), { indexed:0, skipped:2, failed:0, errors:[] });
+});
+
+test('old refs retain outgoing edges until the file is supplied', async () => {
+  const db = fakeDb(), a = def('src/a.js','f');
+  await push(db,[caller,a]);
+  const file = db.files.get(caller.rel).nodes.find((n) => n.label === 'File');
+  delete file.refs;
+  await push(db,[def('z.js','f')]);
+  assert.ok(db.edges.some((e) => e.type === 'CALLS'));
+  assert.equal((await push(db,[caller])).indexed,1);
+  assert.equal(db.edges.filter((e) => e.type === 'USAGE').length,2);
+});
+
+test('observed edge remains after relink, obsolete static lines are cleared', async () => {
+  const db = fakeDb();
+  const a = def('src/a.js','f'), b = def('src/b.js','g'), other = def('other.js','g');
+  await push(db,[caller,a,b,other]);
+  const existing = db.edges.find((e) => e.type === 'CALLS');
+  const observed = {from:existing.from, to:'proj.src.b.g'};
+  await runTool({db,tenant:T},'ingest_traces',{project:'proj',edges:[existing,observed]});
+  assert.equal(existing.observed,undefined); assert.deepEqual(existing.lines,[3]);
+  const edge = db.edges.find((e) => e.observed);
+  assert.equal((await push(db,[])).links,undefined);
+  const { applyChanges } = await import('../../src/indexer.js');
+  await applyChanges(db,T,'proj',[],[other.rel]);
+  assert.ok(db.edges.includes(edge)); assert.deepEqual(edge.lines,[4]);
+  await push(db,[other]);
+  assert.ok(db.edges.includes(edge)); assert.equal(edge.observed,true);
+  assert.equal(edge.line,undefined); assert.equal(edge.lines,undefined);
+});
+
+test('same-name candidates and call lines are independent of insertion order', async () => {
+  const files = ['d','b','c','a'].map((x) => def(x+'.js','f'));
+  const c = { rel:'caller.js', source:'function caller(){\n'+'f();\n'.repeat(7)+'}' };
+  const db = fakeDb(), full = fakeDb();
+  await push(db,[c,...files.slice(0,3)]); await push(db,files.slice(3));
+  await push(full,[...files].reverse().concat(c),{force:true});
+  assert.deepEqual(staticEdges(db),staticEdges(full));
+  assert.deepEqual(staticEdges(db).map((e) => e.to),['proj.a.f','proj.b.f','proj.c.f']);
+  for (const e of staticEdges(db)) { assert.equal(e.line,2); assert.deepEqual(e.lines,[2,3,4,5,6]); }
+});
+
+test('project runs serialize file writes through relink', async () => {
+  const db = fakeDb(), order = [], replace = db.replaceFile, relink = db.relink;
+  db.replaceFile = async (...args) => { order.push(args[1]); await new Promise((r) => setImmediate(r)); return replace(...args); };
+  db.relink = async (...args) => { order.push('link'); return relink.call(db,...args); };
+  await Promise.all([push(db,[def('a.js','a')]),push(db,[def('b.js','b')])]);
+  assert.deepEqual(order,['a.js','link','b.js','link']);
+});
+
+test('an older disk walk finishes before a queued push', async (t) => {
+  const root = tmp(), db = fakeDb(), rel = 'a.js', disk = def(rel,'old'), newer = def(rel,'newer');
+  t.after(() => fs.rmSync(root, {recursive:true,force:true}));
+  put(root,rel,disk.source);
+  const read = fsp.readFile;
+  let entered, resume;
+  const paused = new Promise((r) => { entered = r; }), gate = new Promise((r) => { resume = r; });
+  t.mock.method(fsp,'readFile',async (file,...args) => {
+    const data = await read(file,...args);
+    if (file === path.join(root,rel)) { entered(); await gate; }
+    return data;
+  });
+  const walk = indexRepository(db,T,'proj',root);
+  await paused;
+  const pending = push(db,[newer]); resume();
+  await Promise.all([walk,pending]);
+  assert.equal(db.files.get(rel).hash,sha256(newer.source));
+});
+
+test('exact refs survive storage and choose the first three qualified names', async () => {
+  const db = fakeDb(), files = ['d','c','b','a'].map((n) => def(n+'.js','f'));
+  const doc = {rel:'notes.md',ast:{refs:[{name:'f',exact:true,from:-1,line:4}]}};
+  await push(db,[doc,...files]);
+  const node = db.files.get(doc.rel).nodes.find((n) => n.label === 'File'), raw = node.refs;
+  node.refs = JSON.stringify({ ...JSON.parse(raw), v: REFS_VERSION - 1 });
+  assert.equal((await push(db,[doc])).indexed,1);
+  assert.deepEqual(JSON.parse(raw).pending,[{...doc.ast.refs[0],filePath:doc.rel,fromQn:'proj.notes.md'}]);
+  assert.deepEqual(staticEdges(db).map((e) => e.to),['proj.a.f','proj.b.f','proj.c.f']);
 });
