@@ -16,7 +16,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "mcp__.*synaptree.*__(search_graph|search_code|get_repo_contracts)",
+        "matcher": "mcp__.*synaptree.*__(search_graph|search_code|get_repo_contracts|locate)$",
         "hooks": [
           {
             "type": "command",

@@ -9,7 +9,7 @@ import { resolveContainer } from '../src/launcher.js';
 const HOOK_DEADLINE_MS = 12_000;
 const STORE_TIMEOUT_MS = 5_000;
 const DOCKER_PS_TIMEOUT_MS = 3_000;
-const LOOKUP_TOOLS = /mcp__.*synaptree.*__(search_graph|search_code|get_repo_contracts)/;
+const LOOKUP_TOOLS = /mcp__.*synaptree.*__(search_graph|search_code|get_repo_contracts|locate)$/;
 const SERVER_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 function run(command, args, options, runner) {

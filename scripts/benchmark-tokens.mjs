@@ -7,6 +7,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
+const local = process.env.SYNAPTREE_BENCH_LOCAL === '1';
 const container = process.env.SYNAPTREE_CONTAINER || 'synaptree-synaptree-1';
 const project = process.env.SYNAPTREE_PROJECT || 'synaptree-mcp';
 const client = new Client({ name: 'benchmark-tokens', version: '1' });
@@ -47,12 +48,13 @@ async function call(name, args = {}) {
 async function benchmark() {
   const sha = git('rev-parse', '--short=7', 'HEAD').trim();
   await client.connect(new StdioClientTransport({
-    command: 'docker',
-    args: ['exec', '-i', container, 'node', 'src/cli.js', '--stdio'],
+    ...(local
+      ? { command: process.execPath, args: ['src/cli.js', '--stdio'], cwd: root, env: process.env }
+      : { command: 'docker', args: ['exec', '-i', container, 'node', 'src/cli.js', '--stdio'] }),
     stderr: 'inherit',
   }));
 
-  await call('index_repository');
+  await call('index_repository', local ? { root_path: root } : {});
   const start = performance.now();
   await call('index_repository');
   const duration = Math.round(performance.now() - start);
@@ -65,12 +67,14 @@ async function benchmark() {
     rows.set(label, row);
   }
 
+  let locateTokens = 0;
   for (const symbol of ['claimTask', 'withHud', 'scopedNode', 'ingestAst', 'validateTargetPath']) {
     const found = await call('search_graph', { query: symbol, limit: 5 });
     const qualified = found.split('\n').map((line) => line.split('\t')[0])
       .find((name) => name.endsWith('.' + symbol));
     if (!qualified) throw new Error('search_graph returned no exact match for ' + symbol);
 
+    locateTokens += tokens(await call('locate', { symbol: qualified }));
     const grep = git('grep', '-n', '-w', symbol, '--', 'src');
     const snippet = await call('get_code_snippet', { qualified_name: qualified });
     add('Find and read a function (5)', found + snippet, grep + functionBody(symbol));
@@ -101,6 +105,10 @@ async function benchmark() {
   }
   console.log('| Total | %d | %d |', totalSynaptree, totalPlain);
   console.log('\nSaving on replies: %d%%', Math.round(100 * (1 - totalSynaptree / totalPlain)));
+  const read = rows.get('Find and read a function (5)'), callers = rows.get('Find callers (5)');
+  const plain = read.plain + callers.plain;
+  console.log('Five symbols: locate %d tokens, find/read + find/callers %d, plain search for both %d (locate %d%% of plain)',
+    locateTokens, read.synaptree + callers.synaptree, plain, Math.round(100 * locateTokens / plain));
   console.log('Tools: %d (%d tool-definition tokens)', tools.length, tokens(JSON.stringify(tools)));
   console.log('Second index_repository call: %d ms', duration);
   console.log('Git HEAD: %s%s', sha, sha.startsWith('dd8dacb') ? '' : ' (differs from dd8dacb)');

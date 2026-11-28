@@ -109,7 +109,7 @@ test('static violations are checked by the store before host fallback', () => {
 test('hook keeps lookup session and project identity boundaries', () => {
   const root = path.join(os.tmpdir(), 'synaptree-main-project');
   const { runner, calls } = fakeRunner({ response: { v: 1, ok: true }, commonDir: path.join(root, '.git') });
-  const result = handleHook({ hook_event_name: 'PostToolUse', tool_name: 'mcp__plugin_synaptree_synaptree__search_graph', session_id: 'session-a', tool_input: { project: 'synaptree-main-project' } }, {
+  const result = handleHook({ hook_event_name: 'PostToolUse', tool_name: 'mcp__plugin_synaptree_synaptree__locate', session_id: 'session-a', tool_input: { project: 'synaptree-main-project' } }, {
     cwd: path.join(root, 'worktree'), env: { SYNAPTREE_GUARD_TRANSPORT: 'local' }, runner,
   });
   assert.deepEqual(result, { code: 0 });
@@ -172,5 +172,6 @@ test('hooks configuration has the approved matchers and exec form', () => {
     assert.equal(hook.hooks[0].timeout, 15);
   }
   assert.equal(pre.matcher, 'Write|Edit');
-  assert.equal(post.matcher, 'mcp__.*synaptree.*__(search_graph|search_code|get_repo_contracts)');
+  assert.equal(post.matcher, 'mcp__.*synaptree.*__(search_graph|search_code|get_repo_contracts|locate)$');
+  assert.equal(new RegExp(post.matcher).test('mcp__synaptree__locate_more'), false);
 });
