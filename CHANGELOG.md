@@ -26,6 +26,7 @@
 
 ### Fixed
 
+- The Synaptree plugin declares its MCP server in `.claude-plugin/plugin.json` (version 1.0.1) and `.mcp.json` is removed, so opening this repository no longer adds a project server that fails to start on the unfilled `${CLAUDE_PLUGIN_ROOT}`.
 - Local embeddings failed to load in the Alpine image (`ld-linux-x86-64.so.2` not found).
 - The store now saves via a temp file and rename, so a crash cannot truncate `store.json`.
 - The plugin launcher looks up the synaptree container by its compose service label (`docker compose ps -q synaptree`) instead of a fixed name. A stale hash-prefixed container no longer breaks the bridge. `SYNAPTREE_CONTAINER` still overrides the lookup.

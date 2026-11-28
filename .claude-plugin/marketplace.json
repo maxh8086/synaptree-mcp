@@ -11,7 +11,7 @@
       "name": "synaptree",
       "source": "./",
       "description": "Synaptree code-graph MCP server, launched through src/launcher.js.",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "category": "development"
     }
   ]
