@@ -139,6 +139,33 @@ async function gitGrep(root, pattern, limit) {
   return { matches, more };
 }
 
+function isStoredFileRefs(value) {
+  if (typeof value !== 'string' || !value.trimStart().startsWith('{')) return false;
+  try {
+    const refs = JSON.parse(value);
+    return typeof refs.v === 'number' && Array.isArray(refs.pending) && Array.isArray(refs.imports);
+  } catch {
+    return false;
+  }
+}
+
+// Preserve column names and list positions. Inside nodes and maps, omit private properties.
+function publicGraphValue(value) {
+  if (isStoredFileRefs(value)) return null;
+  if (!value || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map(publicGraphValue);
+  const entries = Object.entries(value);
+  const result = [];
+  for (const [key, val] of entries) {
+    if (typeof val === 'string') {
+      if (!isStoredFileRefs(val)) result.push([key, val]);
+    } else {
+      result.push([key, publicGraphValue(val)]);
+    }
+  }
+  return result.length === entries.length && result.every(([key, val]) => val === value[key]) ? value : Object.fromEntries(result);
+}
+
 async function nodeByQn(ctx, p, qn) {
   const [n] = await ctx.db.run(`MATCH (n:${ROOT_LABEL} {user_id:$u, repo_name:$r, qualified_name:$q}) RETURN properties(n) AS n`, { u: ctx.tenant.user_id, r: p, q: qn });
   return n?.n ?? null;
@@ -298,6 +325,7 @@ export function buildTools() {
   add('search_graph', 'Find symbols by name/text (fulltext) and optional label.',
     { project, query: z.string().optional(), label: z.string().optional(), limit: z.number().int().min(1).max(100).optional(), offset: z.number().int().min(0).optional() },
     async (ctx, a) => {
+      await refreshIndex(ctx, a.project).catch(() => {});
       if (a.label && !NODE_LABELS.includes(a.label)) throw new HttpError(400, `unknown label ${a.label}`);
       const lbl = a.label ? `:${a.label}` : '';
       const lim = a.limit ?? 25;
@@ -334,17 +362,24 @@ export function buildTools() {
       return { matches: out };
     }, C.renderSearchCode);
 
-  add('get_code_snippet', 'Return the source of a symbol by qualified name (stored source first, disk as fallback; read-only).', { project, qualified_name: z.string() },
+  add('get_code_snippet', 'Return the source of a symbol by qualified name (disk first, stored source as fallback; read-only).', { project, qualified_name: z.string() },
     async (ctx, a) => {
+      await refreshIndex(ctx, a.project).catch(() => {});
       const n = await nodeByQn(ctx, a.project, a.qualified_name);
       if (!n) throw new HttpError(404, 'symbol not found');
-      const code = n.source || (n.file_path ? await readLines(rootOf(ctx, a.project), n.file_path, n.start_line ?? 1, n.end_line ?? (n.start_line ?? 1) + 60) : '');
+      const root = meta(ctx, a.project).root;
+      const disk = root && n.file_path ? await readLines(root, n.file_path, n.start_line ?? 1, n.end_line ?? (n.start_line ?? 1) + 60).catch(() => null) : null;
+      const stored = n.source ?? '';
+      const code = disk ?? (stored.length >= 8192 ? stored + '\n# stored copy cut at 8192 characters' : stored);
       return { qualified_name: n.qualified_name, file_path: n.file_path, start_line: n.start_line, end_line: n.end_line, signature: n.signature, code: code.replace(/\r\n/g, '\n') };
     }, C.renderSnippet);
 
   add('trace_path', 'Graph walk from ONE symbol (qualified_name from search_graph). Pick params by question: WHO CALLS X / impact of changing X -> direction:"in", depth 1-3. WHAT DOES X CALL -> direction:"out", depth:1 (true callees; depth 2+ pulls in same-name noise such as .get/.set/.find because receiver calls resolve by name). Default depth is 2, direction both: use only for a quick neighbourhood. Test files are excluded unless include_tests:true. Not for reading code (use get_code_snippet), text/regex matches (use search_code) or counts/filters (use query_graph).',
     { project, qualified_name: z.string(), direction: z.enum(['in', 'out', 'both']).optional(), depth: z.number().int().min(1).max(5).optional(), edge_types: z.array(z.string()).optional(), include_tests: z.boolean().optional() },
-    async (ctx, a) => ({ nodes: await traceRows(ctx, a.project, a.qualified_name, a) }), C.renderTrace);
+    async (ctx, a) => {
+      await refreshIndex(ctx, a.project).catch(() => {});
+      return { nodes: await traceRows(ctx, a.project, a.qualified_name, a) };
+    }, C.renderTrace);
 
   add('query_graph', 'Run a READ-ONLY Cypher query. Must reference $user_id and $repo_name; write clauses are rejected with 403; max 500 rows.',
     { project, cypher: z.string().min(1) },
@@ -352,7 +387,9 @@ export function buildTools() {
       if (WRITE_WORDS.test(a.cypher)) throw new HttpError(403, 'query_graph is read-only: write and CALL clauses are not allowed');
       if (!/\$user_id\b/.test(a.cypher)) throw new HttpError(403, 'query must filter on $user_id (tenant isolation)');
       const rows = await ctx.db.run(a.cypher, { user_id: ctx.tenant.user_id, repo_name: a.project });
-      return { rows: rows.slice(0, 500), truncated: rows.length > 500 };
+      const publicRows = rows.slice(0, 500).map(row =>
+        Object.fromEntries(Object.entries(row).map(([column, value]) => [column, publicGraphValue(value)])));
+      return { rows: publicRows, truncated: rows.length > 500 };
     }, C.renderQueryGraph);
 
   add('get_architecture', 'Overview: counts by label and edge type, languages, top folders.', { project },
@@ -517,7 +554,7 @@ export function buildTools() {
   add('ingest_traces', 'Add runtime-observed CALLS edges to the index (index only; never touches the repo).',
     { project, edges: z.array(z.object({ from: z.string(), to: z.string(), count: z.number().optional() })).max(5000) },
     async (ctx, a) => {
-      await ctx.db.writeEdges(tenant(ctx, a.project), a.edges.map((e) => ({ type: 'CALLS', from: e.from, to: e.to, line: null })));
+      await ctx.db.observeCalls(tenant(ctx, a.project), a.edges);
       return { ingested: a.edges.length };
     });
 
@@ -536,11 +573,11 @@ export function buildTools() {
     async (ctx, a) => {
       const p = { u: ctx.tenant.user_id, r: a.project };
       const nodes = await ctx.db.run(`MATCH (n:${ROOT_LABEL} {user_id:$u, repo_name:$r}) RETURN properties(n) AS p, labels(n) AS l`, p);
-      const edges = await ctx.db.run(`MATCH (a:${ROOT_LABEL} {user_id:$u, repo_name:$r})-[e]->(b:${ROOT_LABEL} {user_id:$u, repo_name:$r}) RETURN a.qualified_name AS \`from\`, b.qualified_name AS \`to\`, type(e) AS type, e.line AS line, e.ambiguous AS ambiguous`, p);
+      const edges = await ctx.db.run(`MATCH (a:${ROOT_LABEL} {user_id:$u, repo_name:$r})-[e]->(b:${ROOT_LABEL} {user_id:$u, repo_name:$r}) RETURN a.qualified_name AS \`from\`, b.qualified_name AS \`to\`, type(e) AS type, e.line AS line, e.lines AS lines, e.observed AS observed, e.ambiguous AS ambiguous`, p);
       return {
         format: 'synaptree-export/1', project: a.project,
-        nodes: nodes.map((x) => { const { user_id, repo_name, embedding, source, ...rest } = x.p; return { ...rest, label: x.l.find((l) => NODE_LABELS.includes(l)) ?? 'Function' }; }),
-        edges, annotations: ctx.store.get('annotations', {})[pkey(ctx, a.project)] ?? {},
+        nodes: nodes.map((x) => { const { user_id, repo_name, embedding, source, refs, ...rest } = x.p; return { ...rest, label: x.l.find((l) => NODE_LABELS.includes(l)) ?? 'Function' }; }),
+        edges: edges.map((e) => ({ ...e, lines: e.lines?.map(Number) ?? null })), annotations: ctx.store.get('annotations', {})[pkey(ctx, a.project)] ?? {},
       };
     });
 

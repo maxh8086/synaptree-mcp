@@ -115,3 +115,40 @@ test('trace_path excludes test files unless include_tests', async () => {
   await runTool(ctx, 'trace_path', { project: 'p', qualified_name: 'p.src.a.f', direction: 'in', include_tests: true });
   assert.equal(calls.at(-1).params.tests, true);
 });
+
+test('query_graph preserves public refs and hides stored File refs by value', async () => {
+  const { ctx } = makeCtx();
+  const stored = ' ' + JSON.stringify({ v: 1, pending: [], imports: [] });
+  const publicJson = JSON.stringify({ v: '1', pending: [], imports: [] });
+  const ast = { properties: { refs: ['target'] } };
+  ctx.db.run = async () => [{
+    refs: 2, ast, metadata: { renamed: stored, refs: publicJson }, list: [stored, publicJson], alias: stored,
+  }];
+  const result = await runTool(ctx, 'query_graph', {
+    project: 'p',
+    cypher: 'MATCH (n:ASTNode {user_id:$user_id}) RETURN count(*) AS refs, n AS ast, n.metadata AS metadata, n.list AS list, n.alias AS alias',
+  });
+  assert.deepEqual(result.rows, [{
+    refs: 2, ast, metadata: { refs: publicJson }, list: [null, publicJson], alias: null,
+  }]);
+});
+
+test('graph queries and exports omit private refs and preserve edge metadata', async () => {
+  const {ctx} = makeCtx(), refs = JSON.stringify({ v: 1, pending: [], imports: [] });
+  const file = { qualified_name: 'p.a', refs }, edge = { type:'CALLS', from:'a', to:'b', line:1, lines:[1,5], observed:true };
+  ctx.db.run = async (q) => {
+    if (q.includes('labels(n) AS l')) return [{ p:file, l:['File'] }];
+    if (q.includes('type(e) AS type')) {
+      assert.match(q,/e.lines AS lines/); assert.match(q,/e.observed AS observed/);
+      return [edge];
+    }
+    return [{ file: {properties:file}, props: [file], alias:refs }];
+  };
+  const query = await runTool(ctx,'query_graph',{project:'p',cypher:'MATCH (f:File {user_id:$user_id}) RETURN f AS file, [properties(f)] AS props, f.refs AS alias'});
+  assert.deepEqual(query.rows,[{file:{properties:{qualified_name:'p.a'}},props:[{qualified_name:'p.a'}],alias:null}]);
+  const data = await runTool(ctx,'export_graph',{project:'p'});
+  assert.deepEqual(data.nodes,[{qualified_name:'p.a',label:'File'}]); assert.deepEqual(data.edges,[edge]);
+  let imported;
+  ctx.db.importGraph = async (t,nodes,edges) => { imported = edges; };
+  await runTool(ctx,'import_graph',{project:'p',data}); assert.deepEqual(imported,[edge]);
+});

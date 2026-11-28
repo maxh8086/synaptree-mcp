@@ -3,6 +3,8 @@ name: synaptree
 services:
   neo4j:
     image: neo4j:5-community
+    # Fixed name, so an interrupted recreate cannot leave a hash-prefixed one behind.
+    container_name: synaptree-neo4j-1
     restart: unless-stopped
     environment:
       NEO4J_AUTH: ${NEO4J_AUTH:?run npm run init-env first}

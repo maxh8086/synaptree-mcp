@@ -25,6 +25,10 @@
 - `link_doc` `parent` is optional. At least one of `parent`, `decisions` or `remove_decisions` is required.
 - In `implementation`, setting a task `IN_PROGRESS` through `manage_ledger` requires `agent_id`.
 - `index_repository` no longer stops at a file it cannot read: the other files are indexed and the reply carries `not_removed`.
+- The first refresh after an upgrade re-indexes every file once and rebuilds data tied to the replaced nodes. Push-only files keep their old outgoing links until you push them again.
+- That rebuild removes links added with `ingest_traces` before the upgrade. Send those traces again.
+- `export_graph` edges now include `lines` and `observed`. In index replies, `links` counts all static links in the project.
+- Graph search, traces and snippets refresh the index before reading. Snippets prefer the file on disk.
 
 ### Fixed
 
@@ -37,3 +41,5 @@
 - The store now saves via a temp file and rename, so a crash cannot truncate `store.json`.
 - The plugin launcher looks up the synaptree container by its compose service label (`docker compose ps -q synaptree`) instead of a fixed name. A stale hash-prefixed container no longer breaks the bridge. `SYNAPTREE_CONTAINER` still overrides the lookup.
 - The default data directory is anchored to the repository root, not the process working directory. A server launched from `C:\Windows\System32` no longer fails with `EPERM` creating its store. `SYNAPTREE_DATA_DIR` still overrides it.
+- Incremental indexing rebuilds cross-file links, recovers interrupted relinks and preserves observed calls between surviving nodes.
+- Docker Compose gives the Neo4j container the fixed name `synaptree-neo4j-1`, so it no longer keeps a hash prefix after an interrupted recreate. Run `docker compose up -d neo4j` to apply it; the data volume is kept.

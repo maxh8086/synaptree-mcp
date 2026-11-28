@@ -5,7 +5,7 @@
 import path from 'node:path';
 import fs from 'node:fs/promises';
 import { watch } from 'chokidar';
-import { indexFiles } from './indexer.js';
+import { indexFiles, applyChanges } from './indexer.js';
 import { ignoredFiles } from './gitignore.js';
 
 export const DESIGNS_DIR = path.join('docs', 'designs');
@@ -32,17 +32,6 @@ export function isOnDesignsBranch(root, full) {
 // Repo-relative, forward-slash path, matching the `rel` keys indexRepository uses.
 const relOf = (root, full) => path.relative(root, full).split(path.sep).join('/');
 
-// Folder nodes that no surviving File lives under are removed (same rule as indexRepository).
-async function pruneOrphanFolders(db, t, project) {
-  if (typeof db.pruneFolders !== 'function') return;
-  const keep = new Set([project]);
-  for (const rel of (await db.fileHashes(t)).keys()) {
-    let acc = project;
-    for (const seg of rel.split('/').slice(0, -1)) keep.add((acc = `${acc}.${seg}`));
-  }
-  await db.pruneFolders(t, keep);
-}
-
 // Serialised event handlers. Every upsert/remove is queued behind the previous one; a failure is logged and
 // does not stop the queue.
 export function createDesignIngestor({ db, tenant, project, root, grammarsDir, log = console.error }) {
@@ -65,8 +54,7 @@ export function createDesignIngestor({ db, tenant, project, root, grammarsDir, l
     remove(full) {
       return enqueue(async () => {
         if (!isMarkdown(full)) return null;
-        await db.deleteFile(t, relOf(root, full));
-        await pruneOrphanFolders(db, t, project);
+        await applyChanges(db, t, project, [], [relOf(root, full)], { prune: true });
         return true;
       }, `remove ${full}`);
     },
