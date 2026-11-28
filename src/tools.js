@@ -23,7 +23,8 @@ import { normalizeTargetPath } from './path-validator.js';
 import { DIRECTORY_MANIFEST_ID, SHARED_PRIMITIVES_ID, DOC_INDEX_ID, directoryContract, initialManifestRows, parseManifestRecord, validateManifest } from './manifests.js';
 import { locate, readLines, searchText, TEST_PATH } from './locate.js';
 import { git } from './git.js';
-import { runCompletionGate } from './scan-gate.js';
+import { runCompletionGate, utilDirExists } from './scan-gate.js';
+import { checkChanges } from './check-changes.js';
 
 const DAY = 86_400_000;
 const STALE_DAYS = 90;
@@ -46,14 +47,6 @@ const project = z.string().min(1).describe('Project (repo) name');
 const guard = (fn) => async (ctx, a) => {
   try { return await fn(ctx, a); } catch (e) { if (e instanceof GuardError) throw new HttpError(e.status, e.message, e.extra); throw e; }
 };
-
-async function utilDirExists(root) {
-  const dirs = await Promise.all(['utils', 'lib'].map(async (name) => {
-    const st = await fs.stat(path.join(root, 'src', name)).catch(() => null);
-    return !!st?.isDirectory();
-  }));
-  return dirs.some(Boolean);
-}
 
 function staleInfo(m, now = Date.now()) {
   const days = m.last_sync ? Math.floor((now - m.last_sync) / DAY) : null;
@@ -315,6 +308,9 @@ export function buildTools() {
 
   add('locate', 'Find a symbol, its code and its direct callers in one lookup.',
     { project, symbol: z.string().min(1), include_tests: z.boolean().default(false) }, locate, C.renderLocate);
+
+  add('check_changes', 'Findings for the changes since a base (default: stored baseline, else HEAD): completion gate reasons and findings, removed symbols still referenced, and callers of changed symbols. Read-only.',
+    { project, base: z.string().min(1).optional(), max_findings: z.number().int().min(1).max(100).default(20) }, checkChanges, C.renderChangeCheck);
 
   add('search_code', 'Regex/literal search over the indexed repository files on disk (read-only).',
     { project, pattern: z.string().min(1), limit: z.number().int().min(1).max(200).optional() },

@@ -322,6 +322,19 @@ test('scan stale, incomplete output and unavailable scanner each block', async (
   }
 });
 
+test('finish_project blocks with Semgrep unavailable and a duplicate ERROR, and the phase stays put', async () => {
+  const { ctx } = makeCtx(); await seedHappy(ctx); await completeEverything(ctx);
+  ctx.gate.snapshot = async (_r, b) => ({ base: b, head: 'test-head', files: [{ path: 'src/a.js', status: 'A', sha256: 'hash' }], rules_sha: 'rules' });
+  ctx.gate.scan = async () => { throw Object.assign(new Error('semgrep missing'), { findings: [{ rule: 'synaptree-duplicate-function-body', path: 'src/a.js', line: 4, severity: 'ERROR', message: 'dup' }] }); };
+  const before = getState(ctx, P).phase;
+  const e = await failOf(call(ctx, 'finish_project'));
+  assert.ok(codesOf(e).includes('scan_unavailable'));
+  assert.ok(codesOf(e).includes('scan_findings'));
+  assert.equal(getState(ctx, P).phase, before);
+  assert.equal(before, 'implementation');
+  assert.equal(getState(ctx, P).scan.blocking, 1);
+});
+
 test('ignored explicit targets still reach the scanner and duplicate ERROR results block', async () => {
   const { ctx } = makeCtx(); await seedHappy(ctx); await completeEverything(ctx);
   let targets;

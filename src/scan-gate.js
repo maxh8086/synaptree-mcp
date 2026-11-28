@@ -105,23 +105,31 @@ async function scanFiles(root, snapshot) {
   const targets = snapshot.files.filter((f) => f.status !== 'D' && CODE_EXT.test(f.path) && !/^tests\/fixtures\/semgrep\//i.test(f.path));
   if (!targets.length) return { findings: [], scanned: new Set() };
   const targetsPath = targets.map((f) => f.path);
-  const semgrep = await runSemgrep(root, targetsPath);
-  const duplicates = [];
+  // Duplicate bodies need no Semgrep, so they are kept even when Semgrep fails (attached to the error).
+  const duplicates = []; let duplicateError = null;
   for (const file of targets) {
     let source;
     try { source = await fs.readFile(path.join(root, ...file.path.split('/')), 'utf8'); }
-    catch { throw new Error(`cannot read ${file.path}`); }
+    catch { duplicateError ??= new Error(`cannot read ${file.path}`); continue; }
     try { duplicates.push(...await findDuplicateBodies(file.path, source)); }
-    catch { throw new Error(`cannot parse ${file.path}`); }
+    catch { duplicateError ??= new Error(`cannot parse ${file.path}`); }
   }
-  const missing = targetsPath.filter((file) => !semgrep.scanned.has(normalizeScanPath(file)));
-  if (missing.length) throw Object.assign(new Error(`Semgrep did not scan ${missing.join(', ')}`), { incomplete:true, paths:missing });
-  const findings = new Map();
-  for (const finding of [...semgrep.findings, ...duplicates]) {
-    const key = `${finding.rule}\0${finding.path}\0${finding.line}`;
-    if (!findings.has(key)) findings.set(key, finding);
-  }
-  return { findings: [...findings.values()], scanned: semgrep.scanned };
+  const dedupe = (list) => {
+    const findings = new Map();
+    for (const finding of list) {
+      const key = `${finding.rule}\0${finding.path}\0${finding.line}`;
+      if (!findings.has(key)) findings.set(key, finding);
+    }
+    return [...findings.values()];
+  };
+  let semgrep;
+  try {
+    semgrep = await runSemgrep(root, targetsPath);
+    const missing = targetsPath.filter((file) => !semgrep.scanned.has(normalizeScanPath(file)));
+    if (missing.length) throw Object.assign(new Error(`Semgrep did not scan ${missing.join(', ')}`), { incomplete:true, paths:missing });
+  } catch (e) { throw Object.assign(e, { findings: dedupe(duplicates) }); }
+  if (duplicateError) throw Object.assign(duplicateError, { findings: dedupe(duplicates) });
+  return { findings: dedupe([...semgrep.findings, ...duplicates]), scanned: semgrep.scanned };
 }
 
 async function manifestPaths(ctx, project) {
@@ -150,10 +158,10 @@ export async function runCompletionGate(ctx, project, base, root, utilDirExists 
     if (!chosen) throw Object.assign(new Error('no baseline is set'), { baseline: true });
     before = await (ctx.gate?.snapshot ?? snapshot)(root, chosen);
   } catch (e) { reasons.push(e.baseline ? err('baseline_invalid', { base: base ?? state?.baseline ?? null }) : e.scanUnavailable ? err('scan_unavailable', { cause:e.message }) : err('workspace_unavailable', { cause: e.message })); return { reasons }; }
-  let sem;
+  let sem = { findings: [], scanned: new Set() };
   const hasTargets = before.files.some((f) => f.status !== 'D' && CODE_EXT.test(f.path) && !/^tests\/fixtures\/semgrep\//i.test(f.path));
-  try { sem = hasTargets ? await (ctx.gate?.scan ?? scan)(root, before.files) : { findings:[], scanned:[] }; sem = { findings: sem.findings ?? [], scanned: new Set(sem.scanned ?? []) }; }
-  catch (e) { reasons.push(e.incomplete ? err('scan_incomplete', { paths: e.paths }) : err('scan_unavailable', { cause: e.message })); sem = { findings: [], scanned: new Set() }; }
+  try { const found = hasTargets ? await (ctx.gate?.scan ?? scan)(root, before.files) : { findings:[], scanned:[] }; sem = { findings: found.findings ?? [], scanned: new Set(found.scanned ?? []) }; }
+  catch (e) { reasons.push(e.incomplete ? err('scan_incomplete', { paths: e.paths }) : err('scan_unavailable', { cause: e.message })); sem = { findings: e.findings ?? [], scanned: new Set() }; }
   const added = before.files.filter((f) => f.status === 'A');
   const pathItems = added.map((f) => ({ path:f.path, ...validateTargetPath(f.path, 'create', { utilDirExists, hasLookup:true }) })).filter((x) => !x.allowed);
   if (pathItems.length) reasons.push(err('path_violation', { items:pathItems }));
@@ -172,6 +180,14 @@ export async function runCompletionGate(ctx, project, base, root, utilDirExists 
     if (JSON.stringify(before) !== JSON.stringify(after)) reasons.push(err('scan_stale', { paths }));
   } catch { reasons.push(err('scan_stale', { paths:before.files.map((f) => f.path) })); }
   return { snapshot: before, baseline:chosen, findings:sem.findings ?? [], reasons, blocking:(sem.findings ?? []).filter((f) => f.severity === 'ERROR').length };
+}
+
+export async function utilDirExists(root) {
+  const dirs = await Promise.all(['utils', 'lib'].map(async (name) => {
+    const st = await fs.stat(path.join(root, 'src', name)).catch(() => null);
+    return !!st?.isDirectory();
+  }));
+  return dirs.some(Boolean);
 }
 
 function changedPaths(before, after) {
