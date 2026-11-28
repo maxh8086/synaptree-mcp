@@ -1,6 +1,6 @@
 // Guardrails: decision log, phase gate, doc linking and task ledger per (tenant, project).
-// Pure logic on top of the Store. Imports nothing but node builtins (none needed) so it can be
-// used from tools.js without a circular import.
+// Pure logic on top of the Store, shared by MCP tools and the guard CLI.
+import { validateTargetPath } from './path-validator.js';
 
 export class GuardError extends Error {
   constructor(status, message, extra = {}) {
@@ -45,7 +45,7 @@ export const docDecisions = (doc) => doc.decisions ?? [];
 export const decisionScope = (d) => d.scope ?? 'project';
 
 export function emptyState() {
-  return { phase: 'brainstorm', seq: { D: 0, K: 0, T: 0 }, decisions: {}, docs: {}, ledger: {}, updated: 0 };
+  return { phase: 'brainstorm', seq: { D: 0, K: 0, T: 0 }, decisions: {}, docs: {}, ledger: {}, lookups: {}, checks: [], updated: 0 };
 }
 
 export const key = (ctx, project) => `${ctx.tenant.user_id}/${project}`;
@@ -72,6 +72,40 @@ export function mutate(ctx, project, fn) {
     return all;
   });
   return out;
+}
+
+export function recordLookup(ctx, project, session, tool, at = Date.now()) {
+  if (!session) return null;
+  return mutate(ctx, project, (s) => {
+    const newest = new Map(Object.entries(s.lookups ?? {}));
+    newest.delete(session);
+    newest.set(session, { tool, at });
+    s.lookups = Object.fromEntries([...newest].slice(-200));
+    return s.lookups[session];
+  });
+}
+
+export function recordPathCheck(ctx, project, check) {
+  return mutate(ctx, project, (s) => {
+    s.checks ??= [];
+    s.checks.push(check);
+    if (s.checks.length > 200) s.checks.splice(0, s.checks.length - 200);
+    return check;
+  });
+}
+
+// The MCP validator and local guard CLI use the same decision, ledger and audit path.
+export function checkPath(ctx, project, relPath, operation, session, utilDirExists) {
+  const lookups = getState(ctx, project).lookups ?? {};
+  const result = validateTargetPath(relPath, operation, {
+    utilDirExists,
+    hasLookup: !!(session && Object.hasOwn(lookups, session)),
+  });
+  const normalized = relPath.replace(/\\/g, '/');
+  const check = { path: normalized, operation, session: session ?? null, allowed: result.allowed, code: result.code, at: Date.now() };
+  recordPathCheck(ctx, project, check);
+  ctx.store.audit({ event: result.allowed ? 'path_allowed' : 'path_blocked', user: ctx.tenant.user_id, project, ...check });
+  return result;
 }
 
 // Every guardrail mutation calls this first. A complete project is read-only except for set_phase (reopen).
@@ -272,7 +306,7 @@ export function recordDecision(s, a = {}) {
 export const FINISH_ITEM_CAP = 20;
 
 // The only place that decides whether the project may close. Collects every failed reason, then throws once.
-export function enforceImplementationProgress(s) {
+export function enforceImplementationProgress(s, gateReasons = []) {
   const reasons = [];
   if (s.phase !== 'implementation') reasons.push({ code: 'wrong_phase', phase: s.phase });
 
@@ -298,6 +332,7 @@ export function enforceImplementationProgress(s) {
 
   const blockers = gateBlockers(s, 'implementation');
   if (Object.values(blockers).some((list) => list.length > 0)) reasons.push({ code: 'gate_blocked', blockers });
+  reasons.push(...gateReasons);
 
   if (reasons.length > 0) {
     throw new GuardError(409, `project cannot finish: ${reasons.map((r) => r.code).join(', ')}`, {
@@ -308,11 +343,11 @@ export function enforceImplementationProgress(s) {
   return { ok: true };
 }
 
-export function setPhase(s, { phase } = {}) {
+export function setPhase(s, { phase } = {}, gateReasons = []) {
   if (!PHASES.includes(phase)) throw new GuardError(400, `invalid phase: ${phase}`);
   const previous = s.phase;
   if (phase === 'complete') {
-    enforceImplementationProgress(s);
+    enforceImplementationProgress(s, gateReasons);
     s.phase = 'complete';
     return { phase, previous };
   }

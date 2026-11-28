@@ -1,6 +1,8 @@
 // Graph vocabulary shared by every module. The label/edge lists are the spec's closed sets.
 
 export const ROOT_LABEL = 'CodeNode';
+export const MANIFEST_LABEL = 'Manifest';
+export const MANIFEST_IDS = ['manifest/directory-contract', 'manifest/shared-primitives', 'manifest/doc-index'];
 
 export const NODE_LABELS = [
   'Project', 'Package', 'Folder', 'File', 'Module', 'Class', 'Function',

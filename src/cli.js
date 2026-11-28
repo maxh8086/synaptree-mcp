@@ -2,17 +2,8 @@
 import path from 'node:path';
 import { readFileSync } from 'node:fs';
 import { parseEnv } from 'node:util';
-import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { loadConfig } from './config.js';
-import { Db } from './db.js';
 import { Store } from './store.js';
-import { Llm } from './llm.js';
-import { createMcpServer } from './mcp.js';
-import { createApp } from './server.js';
-import { startDesignWatcher } from './watcher.js';
-import { startAstWatcher } from './ast-watcher.js';
-import { startMemoryWatcher } from './memory-watcher.js';
-import { setupEgmBridge } from '../scripts/setup-egm-bridge.js';
 
 // The project's own .env is authoritative for its NEO4J_* / SYNAPTREE_* keys, so a host process (e.g. an agent
 // gateway that spawns us over stdio) cannot point us at someone else's database through inherited variables.
@@ -22,6 +13,7 @@ try {
 } catch { /* no .env: use process env */ }
 
 async function boot() {
+  const [{ Db }, { Llm }] = await Promise.all([import('./db.js'), import('./llm.js')]);
   const cfg = loadConfig();
   const db = new Db(cfg);
   await db.init();
@@ -32,18 +24,46 @@ async function boot() {
 
 const mode = process.argv[2] === '--stdio' ? 'stdio' : process.argv[2] ?? 'serve';
 
+async function runGuard() {
+  const input = await new Promise((resolve) => {
+    let text = '';
+    process.stdin.setEncoding('utf8');
+    process.stdin.on('data', (chunk) => { text += chunk; });
+    process.stdin.on('end', () => resolve(text));
+  });
+  let out = {};
+  try {
+    const request = JSON.parse(input);
+    const cfg = loadConfig();
+    const store = new Store(cfg.dataDir);
+    const ctx = { store, tenant: { user_id: cfg.userId } };
+    const { recordLookup, checkPath } = await import('./guardrails.js');
+    if (request.op === 'lookup' && request.project && request.session && request.tool) {
+      recordLookup(ctx, request.project, request.session, request.tool);
+      out = { v: 1, ok: true };
+    } else if (request.op === 'check' && request.project && typeof request.path === 'string') {
+      out = { v: 1, ...checkPath(ctx, request.project, request.path, request.operation, request.session, !!request.utilDirExists) };
+    }
+  } catch { /* An invalid or unavailable store is reported as an invalid response to the hook. */ }
+  process.stdout.write(`${JSON.stringify(out)}\n`);
+}
+
 // Injects the synaptree data-access block into the EGM plugin on every server start, so the bridge is applied
 // without a manual step and is re-applied after the plugin cache gets a new version. Idempotent: files that
 // already carry the block are skipped. Disable with SYNAPTREE_EGM_BRIDGE=0. Never throws.
-function applyEgmBridge() {
+async function applyEgmBridge() {
   if (process.env.SYNAPTREE_EGM_BRIDGE === '0') return;
+  const { setupEgmBridge } = await import('../scripts/setup-egm-bridge.js');
   setupEgmBridge({ auto: true }).catch((err) => console.error(`[synaptree-egm-bridge] skipped: ${err.message}`));
 }
 
 // Background EGM artifact sync: docs/designs/*.md under the working directory are kept in the graph as they change.
 // Disable with SYNAPTREE_WATCH=0. Logs go to stderr so stdio transport output stays clean.
-function startBackgroundWatch(ctx) {
-  applyEgmBridge();
+async function startBackgroundWatch(ctx) {
+  await applyEgmBridge();
+  const { startAstWatcher } = await import('./ast-watcher.js');
+  const { startMemoryWatcher } = await import('./memory-watcher.js');
+  const { startDesignWatcher } = await import('./watcher.js');
   if (process.env.SYNAPTREE_WATCH !== '0' || process.env.SYNAPTREE_AST_WATCH === '1') ctx.astWatchers ||= new Map();
   if (process.env.SYNAPTREE_AST_WATCH === '1' && ctx.astWatchers) {
     try {
@@ -66,13 +86,18 @@ function startBackgroundWatch(ctx) {
   }
 }
 
-if (mode === 'stdio') {
+if (mode === 'guard') {
+  await runGuard();
+} else if (mode === 'stdio') {
+  const { StdioServerTransport } = await import('@modelcontextprotocol/sdk/server/stdio.js');
+  const { createMcpServer } = await import('./mcp.js');
   const ctx = await boot();
-  startBackgroundWatch(ctx);
+  await startBackgroundWatch(ctx);
   await createMcpServer(ctx).connect(new StdioServerTransport());
 } else if (mode === 'serve') {
+  const { createApp } = await import('./server.js');
   const ctx = await boot();
-  startBackgroundWatch(ctx);
+  await startBackgroundWatch(ctx);
   createApp(ctx).listen(ctx.cfg.port, ctx.cfg.host, () => {
     console.error(`synaptree-mcp listening on http://${ctx.cfg.host}:${ctx.cfg.port} (UI: /ui, MCP SSE: /sse, data: ${path.resolve(ctx.cfg.dataDir)})`);
   });

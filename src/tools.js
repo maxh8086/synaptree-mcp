@@ -1,7 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { execFile } from 'node:child_process';
 import { z } from 'zod';
 import { ROOT_LABEL, NODE_LABELS, EDGE_TYPES, PRODUCED_EDGE_TYPES, DEFAULT_IGNORE_DIRS, assertEdge } from './constants.js';
 import { indexRepository, sha256, walk } from './indexer.js';
@@ -15,11 +14,15 @@ import { DEFAULT_SYSTEM_PROMPT, renderPrompt } from './prompt.js';
 import { ERD_SYSTEM_PROMPT, buildPrompt, applyEnrichment } from './erd-ai.js';
 import { modelToGraph, digest, SCHEMA_ROOT } from './schema-graph.js';
 import { ErdError, parseDdl, introspect, toMermaid, toCsv, publicConnection } from './erd.js';
-import { GuardError, mutate, getState, status, recordDecision, setPhase, createDoc, linkDoc, ledger, completeDoc, scopedNode, enforceImplementationProgress, claimTask } from './guardrails.js';
+import { GuardError, mutate, getState, hasState, status, recordDecision, setPhase, createDoc, linkDoc, ledger, completeDoc, scopedNode, enforceImplementationProgress, claimTask, recordLookup, checkPath } from './guardrails.js';
 import { ingestRepository } from './ast-ingest.js';
 import { startAstWatcher } from './ast-watcher.js';
 import { startMemoryWatcher } from './memory-watcher.js';
 import { recordDecision as writeDecision, searchMemory } from './memory.js';
+import { normalizeTargetPath } from './path-validator.js';
+import { DIRECTORY_MANIFEST_ID, SHARED_PRIMITIVES_ID, DOC_INDEX_ID, directoryContract, initialManifestRows, parseManifestRecord, validateManifest } from './manifests.js';
+import { git } from './git.js';
+import { runCompletionGate } from './scan-gate.js';
 
 export class HttpError extends Error {
   constructor(status, message, extra = {}) { super(message); this.status = status; this.extra = extra; }
@@ -51,6 +54,14 @@ const guard = (fn) => async (ctx, a) => {
 // Per-project metadata kept in the synaptree store, never in the user's repo.
 const meta = (ctx, p) => ctx.store.get('projects', {})[pkey(ctx, p)] ?? {};
 const setMeta = (ctx, p, patch) => ctx.store.update('projects', (all) => { all[pkey(ctx, p)] = { ...(all[pkey(ctx, p)] ?? {}), ...patch }; return all; });
+
+async function utilDirExists(root) {
+  const dirs = await Promise.all(['utils', 'lib'].map(async (name) => {
+    const st = await fs.stat(path.join(root, 'src', name)).catch(() => null);
+    return !!st?.isDirectory();
+  }));
+  return dirs.some(Boolean);
+}
 
 function staleInfo(m, now = Date.now()) {
   const days = m.last_sync ? Math.floor((now - m.last_sync) / DAY) : null;
@@ -86,13 +97,42 @@ async function readLines(root, rel, from, to) {
 
 // Git is optional (absent in some images, repo may not be a checkout): every caller must handle null and fall back.
 // autocrlf=input: CRLF checkouts on bind mounts (Windows) must not read as modified in a Linux container.
-const GIT = ['-c', 'safe.directory=*', '-c', 'core.autocrlf=input'];
-function git(root, args, timeout = 10_000) {
-  return new Promise((resolve) => {
-    execFile('git', [...GIT, ...args], { cwd: root, timeout, maxBuffer: 16 * 1024 * 1024 }, (err, out) => resolve(err ? null : out));
-  });
-}
 const headSha = async (root) => (await git(root, ['rev-parse', 'HEAD']))?.trim() || null;
+
+async function completeProject(ctx, projectName, root, base, reason) {
+  const current = getState(ctx, projectName);
+  if (current.phase !== 'implementation') throw new GuardError(409, 'project can finish only from implementation', { code:'finish_blocked', reasons:[{code:'wrong_phase',phase:current.phase}] });
+  if (base !== undefined) {
+    const invalid = (message) => { throw new HttpError(400, message, { code:'invalid_base' }); };
+    if (!reason) invalid('reason is required when setting base');
+    if (!root) invalid('workspace root is unavailable');
+    const head = await headSha(root);
+    const candidate = (await git(root, ['rev-parse', '--verify', `${base}^{commit}`]))?.trim();
+    const common = candidate && head ? (await git(root, ['merge-base', candidate, head]))?.trim() : null;
+    if (!candidate || common !== candidate || candidate === head) invalid('base must exist and be a strict ancestor of HEAD');
+    if (current.baseline) {
+      const stored = (await git(root, ['rev-parse', '--verify', `${current.baseline}^{commit}`]))?.trim();
+      const storedCommon = stored && head ? (await git(root, ['merge-base', stored, head]))?.trim() : null;
+      if (stored && (stored === head || storedCommon === stored)) invalid('base can be changed only when the stored baseline is unset or invalid');
+    }
+    mutate(ctx, projectName, (s) => { s.baseline = candidate; });
+    ctx.store.audit({ event:current.baseline ? 'baseline_reset' : 'baseline_set', user:ctx.tenant.user_id, project:projectName, base:candidate, reason });
+  }
+  const gate = await runCompletionGate(ctx, projectName, undefined, root, root ? await utilDirExists(root) : false);
+  mutate(ctx, projectName, (s) => { s.scan = { at:Date.now(), ...(gate.snapshot ?? {}), blocking:gate.blocking ?? 0, findings:(gate.findings ?? []).slice(0,50) }; });
+  const out = mutate(ctx, projectName, (s) => {
+    const previous = s.phase;
+    const gateReasons = [...(gate.reasons ?? [])];
+    if (gate.baseline !== undefined && s.baseline !== gate.baseline) gateReasons.push({ code:'scan_stale', paths:[] });
+    enforceImplementationProgress(s, gateReasons);
+    s.phase = 'complete';
+    if (gate.snapshot?.head) s.baseline = gate.snapshot.head;
+    return { phase:'complete', previous };
+  });
+  if (out.previous !== out.phase) ctx.store.audit({ event:'phase_changed', user:ctx.tenant.user_id, project:projectName, from:out.previous, to:out.phase });
+  ctx.store.audit({ event:'project_finished', user:ctx.tenant.user_id, project:projectName, from:out.previous });
+  return out;
+}
 // Patterns whose JS RegExp meaning differs from POSIX ERE stay on the JS path.
 const JS_ONLY = /\(\?|\\[dDtnrfvu0-9xcpk]/;
 
@@ -243,7 +283,10 @@ export function buildTools() {
     async (ctx, a) => {
       const t = tenant(ctx, a.project);
       const [{ c }] = await ctx.db.run(`MATCH (n:${ROOT_LABEL} {user_id:$u, repo_name:$r}) RETURN count(n) AS c`, { u: t.user_id, r: t.repo_name });
-      if (!c) throw new HttpError(404, `Project "${a.project}" has no indexed content`);
+      const guardrailOnly = !c && hasState(ctx, a.project);
+      const manifestsOnly = !c && !guardrailOnly && typeof ctx.db.readManifests === 'function'
+        && (await ctx.db.readManifests(t)).length > 0;
+      if (!c && !guardrailOnly && !manifestsOnly) throw new HttpError(404, `Project "${a.project}" has no indexed content or guardrail state`);
       const tokens = (ctx.deleteTokens ??= new Map());
       if (a.dry_run || !a.delete_token) {
         const token = crypto.randomUUID();
@@ -260,7 +303,8 @@ export function buildTools() {
       if (a.confirm_name !== a.project) throw new HttpError(400, 'confirm_name does not match the repo name');
       if (a.confirm_phrase !== DELETE_PHRASE) throw new HttpError(400, `confirm_phrase must be exactly "${DELETE_PHRASE}"`);
       if (rec.nodes !== c) throw new HttpError(409, 'repo changed between steps; start again with dry_run:true');
-      const removed = await ctx.db.purgeProject(t);
+      const removed = c ? await ctx.db.purgeProject(t) : 0;
+      if (ctx.db.deleteManifests) await ctx.db.deleteManifests(t);
       ctx.store.update('projects', (all) => { delete all[pkey(ctx, a.project)]; return all; });
       ctx.store.update('annotations', (all) => { delete all[pkey(ctx, a.project)]; return all; });
       ctx.store.update('guardrails', (all) => { delete all[pkey(ctx, a.project)]; return all; });
@@ -397,7 +441,21 @@ export function buildTools() {
     { project, phase: z.enum(['brainstorm', 'planning', 'goldfish_review', 'implementation', 'complete']) },
     guard(async (ctx, a) => {
       try {
-        const out = mutate(ctx, a.project, (s) => setPhase(s, a));
+        if (a.phase === 'complete') {
+          return await completeProject(ctx, a.project, meta(ctx, a.project).root);
+        }
+        let baseline;
+        if (a.phase === 'implementation') {
+          const current = getState(ctx, a.project);
+          if (!current.baseline) {
+            try { baseline = await headSha(rootOf(ctx, a.project)); }
+            catch { baseline = null; } // Git/root failures do not block entering implementation.
+          }
+        }
+        const out = mutate(ctx, a.project, (s) => { if (baseline && !s.baseline) s.baseline = baseline; return setPhase(s, a); });
+        if (baseline && out.phase === 'implementation') {
+          ctx.store.audit({ event:'baseline_set', user:ctx.tenant.user_id, project:a.project, base:baseline });
+        }
         if (out.previous !== out.phase) {
           ctx.store.audit({ event: 'phase_changed', user: ctx.tenant.user_id, project: a.project, from: out.previous, to: out.phase });
           if (out.phase === 'complete') ctx.store.audit({ event: 'project_finished', user: ctx.tenant.user_id, project: a.project, from: out.previous });
@@ -452,18 +510,11 @@ export function buildTools() {
       return out;
     }));
 
-  add('finish_project', 'Close the project: sets phase complete. Passes only in implementation when every ledger task is COMPLETED, every doc with tasks is done, and the implementation gate is clear. A refusal lists every failed reason (finish_blocked).',
-    { project },
+  add('finish_project', 'Close the project after a baseline diff, Semgrep scan, path check, doc index check and implementation gate check. Pass base and reason only to replace a missing or invalid baseline.',
+    { project, base:z.string().optional(), reason:z.string().max(500).optional() },
     guard(async (ctx, a) => {
       try {
-        const out = mutate(ctx, a.project, (s) => {
-          const previous = s.phase;
-          enforceImplementationProgress(s);
-          s.phase = 'complete';
-          return { phase: 'complete', previous };
-        });
-        ctx.store.audit({ event: 'project_finished', user: ctx.tenant.user_id, project: a.project, from: out.previous });
-        return out;
+        return await completeProject(ctx, a.project, meta(ctx, a.project).root, a.base, a.reason);
       } catch (e) {
         if (e instanceof GuardError && e.status === 409 && e.extra?.code === 'finish_blocked') {
           ctx.store.audit({ event: 'finish_blocked', user: ctx.tenant.user_id, project: a.project, to: 'complete', reasons: e.extra.reasons });
@@ -736,6 +787,66 @@ export function buildTools() {
         referenced_by: m.relationships.filter((r) => r.to === t.id),
       };
     });
+
+  // ---- Guardrail path checks and pinned repository manifests. ----
+  add('validate_path', 'Check whether a root-relative path may be created or modified under the repository guardrails. Every in-root decision is recorded.',
+     { project, path: z.string().min(1).max(1000), operation: z.enum(['create', 'modify']), session_id: z.string().max(200).optional() },
+    guard(async (ctx, a) => {
+      const root = meta(ctx, a.project).root;
+      const rootStat = root ? await fs.stat(root).catch(() => null) : null;
+      if (!rootStat?.isDirectory()) throw new HttpError(409, 'No usable workspace root is available for this project', { code: 'workspace_unavailable' });
+
+      const normalized = normalizeTargetPath(a.path);
+      if (normalized.outside) throw new HttpError(400, 'path escapes project root', { code: 'outside_root' });
+      return checkPath(ctx, a.project, normalized.path, a.operation, a.session_id, await utilDirExists(root));
+    }));
+
+  add('get_repo_contracts', 'Return the pinned directory contract and shared primitive and documentation manifests for a project. Seeds the stored manifests when missing.',
+     { project, session_id: z.string().max(200).optional() },
+    guard(async (ctx, a) => {
+      const t = tenant(ctx, a.project);
+      let records;
+      try {
+        await ctx.db.seedManifests(t, initialManifestRows());
+        records = await ctx.db.readManifests(t);
+      } catch (e) {
+        throw new HttpError(503, 'Repository manifests are unavailable', { code: 'manifest_unavailable' });
+      }
+      let stored;
+      try { stored = new Map(records.map((record) => [record.id, parseManifestRecord(record)])); }
+      catch { throw new HttpError(503, 'Repository manifests are unavailable', { code: 'manifest_unavailable' }); }
+      const manifests = {
+        [DIRECTORY_MANIFEST_ID]: { pinned: true, content: directoryContract() },
+        [SHARED_PRIMITIVES_ID]: stored.get(SHARED_PRIMITIVES_ID),
+        [DOC_INDEX_ID]: stored.get(DOC_INDEX_ID),
+      };
+      if (!manifests[SHARED_PRIMITIVES_ID] || !manifests[DOC_INDEX_ID]) throw new HttpError(503, 'Repository manifests are unavailable', { code: 'manifest_unavailable' });
+      if (a.session_id) recordLookup(ctx, a.project, a.session_id, 'get_repo_contracts');
+      return { manifests };
+    }));
+
+  add('upsert_manifest', 'Replace a mutable pinned manifest with an optimistic version check.',
+    { project, id: z.string().min(1), content: z.unknown(), expected_version: z.number().int().min(1) },
+    guard(async (ctx, a) => {
+      let content;
+      try { content = validateManifest(a.id, a.content); }
+      catch (e) {
+        const code = e.code === 'manifest_readonly' ? 'manifest_readonly' : 'invalid_manifest';
+        throw new HttpError(400, e.message, { code });
+      }
+      const t = tenant(ctx, a.project);
+      const updated = Date.now();
+      let row;
+      try {
+        await ctx.db.seedManifests(t, initialManifestRows(updated));
+        [row] = await ctx.db.updateManifest(t, { id: a.id, expectedVersion: a.expected_version, content: JSON.stringify(content), updated });
+      } catch {
+        throw new HttpError(503, 'Repository manifests are unavailable', { code: 'manifest_unavailable' });
+      }
+      if (!row?.matched) throw new HttpError(409, 'Manifest version does not match expected_version', { code: 'version_conflict' });
+      ctx.store.audit({ event: 'manifest_updated', user: t.user_id, project: a.project, id: a.id, version: row.version });
+      return { id: a.id, version: row.version, updated: row.updated };
+    }));
 
   return T;
 }

@@ -1,0 +1,37 @@
+rules:
+  - id: synaptree-direct-env-access
+    message: Read environment configuration through the centralized config module.
+    severity: ERROR
+    languages: [javascript, typescript, python]
+    paths:
+      exclude:
+        - src/config.js
+        - src/config/**
+    pattern-either:
+      - pattern: process.env
+      - pattern: os.environ
+      - pattern: os.getenv(...)
+
+  - id: synaptree-standalone-http-client
+    message: Use the shared HTTP client instead of constructing a standalone client.
+    severity: ERROR
+    languages: [javascript, typescript, python]
+    paths:
+      exclude:
+        - src/lib/http-client.*
+    pattern-either:
+      - pattern: axios.create(...)
+      - pattern: httpx.AsyncClient(...)
+      - pattern: requests.Session(...)
+
+  - id: synaptree-url-literal
+    message: Move URL configuration out of source literals.
+    severity: WARNING
+    languages: [javascript, typescript, python]
+    paths:
+      exclude:
+        - src/config.js
+        - src/config/**
+        - tests/**
+    pattern-regex: >-
+      ['"]https?://[^'"]+['"]

@@ -1,6 +1,6 @@
 {
   "name": "synaptree",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Synaptree code-graph MCP server. Starts the Docker Compose stack on connect and stops it when the last client exits.",
   "author": {
     "name": "Vaibhav Pavtekar"
