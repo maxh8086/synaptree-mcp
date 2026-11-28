@@ -1,5 +1,7 @@
 import neo4j from 'neo4j-driver';
 import { ROOT_LABEL, INDEX_NAMES, EMBEDDING_DIMS, NODE_LABELS, assertLabel, assertEdge } from './constants.js';
+import { AST_LABEL, SEMANTIC_LABEL } from './constants.js';
+import { initGraphRagSchema } from './graphrag-schema.js';
 
 import { SCHEMA_ROOT, SCHEMA_LABELS, SCHEMA_EDGES } from './schema-graph.js';
 
@@ -27,6 +29,7 @@ export class Db {
     await w(`CREATE INDEX code_name_idx IF NOT EXISTS FOR (n:${ROOT_LABEL}) ON (n.user_id, n.repo_name, n.name)`);
     await w(`CREATE FULLTEXT INDEX ${INDEX_NAMES.fulltext ?? 'code_fulltext_idx'} IF NOT EXISTS FOR (n:${ROOT_LABEL}) ON EACH [n.name, n.qualified_name, n.signature, n.docstring]`);
     await w(`CREATE VECTOR INDEX ${INDEX_NAMES.vector ?? 'code_embedding_idx'} IF NOT EXISTS FOR (n:${ROOT_LABEL}) ON (n.embedding) OPTIONS {indexConfig: {\`vector.dimensions\`: ${EMBEDDING_DIMS}, \`vector.similarity_function\`: 'cosine'}}`);
+    await initGraphRagSchema(this);
   }
 
   async ping() { await this.run('RETURN 1 AS ok'); return true; }
@@ -153,6 +156,12 @@ export class Db {
   // Structural nodes (Project/Folder) have no file_path, so remove them only when nothing else references the repo.
   async purgeProject(t) {
     const [{ c }] = await this.run(`MATCH (n:${ROOT_LABEL} {user_id:$u, repo_name:$r}) RETURN count(n) AS c`, { u: t.user_id, r: t.repo_name });
+    for (const label of [AST_LABEL, SEMANTIC_LABEL]) {
+      for (;;) {
+        const [{ d }] = await this.run(`MATCH (n:${label} {user_id:$u, repo_name:$r}) WITH n LIMIT 5000 DETACH DELETE n RETURN count(*) AS d`, { u: t.user_id, r: t.repo_name }, { write: true });
+        if (!d) break;
+      }
+    }
     for (;;) {
       const [{ d }] = await this.run(
         `MATCH (n:${ROOT_LABEL} {user_id:$u, repo_name:$r}) WITH n LIMIT 5000 DETACH DELETE n RETURN count(*) AS d`,

@@ -4,6 +4,11 @@
 
 ### Added
 
+- GraphRAG schema on Neo4j 5.26 Community: `ASTNode` and `SemanticNode` labels with composite keys, and the 384-dimension cosine vector index `semantic_memory_index`. Embeddings are stored as `LIST<FLOAT>`. `npm run graph:setup` applies the schema.
+- Local CPU embeddings with `@huggingface/transformers` (`Xenova/bge-small-en-v1.5`, quantised by default). The model is downloaded from huggingface.co on first use and cached under `<data dir>/models`.
+- JavaScript and TypeScript AST graph built with Babel, with `IMPORTS`, `EXPORTS`, `IMPLEMENTS` and `CALLS` edges: new tool `synaptree_map_codebase`, a file watcher that keeps it current, and `npm run graph:ingest`.
+- Semantic memory: new tools `synaptree_record_decision` (writes Markdown to `.synaptree/memory/` and indexes it) and `synaptree_search_memory` (vector similarity plus code relationships), a header-preserving Markdown chunker and a memory-folder watcher.
+- New variables `SYNAPTREE_AST_WATCH`, `SYNAPTREE_MODEL_DIR` and `SYNAPTREE_EMBED_DTYPE`.
 - Guardrails for agents: new tools `record_decision`, `set_phase`, `create_doc`, `link_doc`, `manage_ledger`, `complete_doc` and `guardrail_status`. Project-scoped MCP responses get a one-line status line (HUD) once the project has guardrail state. Per-project state is kept in the synaptree store, not in the repository.
 - Guardrails: new tools `get_scoped_node`, `claim_task` and `finish_project`, and a new terminal `complete` phase, reachable only from `implementation`.
 - Guardrails: decision scope (`doc` or `project`), `applies_to` on `record_decision`, and `decisions` on `create_doc` and `link_doc`, with an orphan gate (`orphan_decisions`, `unmanifested_docs`). Legacy decisions without a scope count as project-scoped.

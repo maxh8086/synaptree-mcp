@@ -16,6 +16,10 @@ import { ERD_SYSTEM_PROMPT, buildPrompt, applyEnrichment } from './erd-ai.js';
 import { modelToGraph, digest, SCHEMA_ROOT } from './schema-graph.js';
 import { ErdError, parseDdl, introspect, toMermaid, toCsv, publicConnection } from './erd.js';
 import { GuardError, mutate, getState, status, recordDecision, setPhase, createDoc, linkDoc, ledger, completeDoc, scopedNode, enforceImplementationProgress, claimTask } from './guardrails.js';
+import { ingestRepository } from './ast-ingest.js';
+import { startAstWatcher } from './ast-watcher.js';
+import { startMemoryWatcher } from './memory-watcher.js';
+import { recordDecision as writeDecision, searchMemory } from './memory.js';
 
 export class HttpError extends Error {
   constructor(status, message, extra = {}) { super(message); this.status = status; this.extra = extra; }
@@ -58,6 +62,14 @@ function rootOf(ctx, p) {
   const r = meta(ctx, p).root;
   if (!r) throw new HttpError(404, `No local path known for "${p}"; run index_repository with root_path first`);
   return r;
+}
+
+function memoryRoot(ctx, p) {
+  const indexed=meta(ctx,p).root;
+  if(indexed)return indexed;
+  const workspace=ctx.cfg.workspaceRoot?path.resolve(ctx.cfg.workspaceRoot):null;
+  if(workspace&&(path.basename(workspace)===p||process.env.SYNAPTREE_PROJECT===p))return workspace;
+  throw new HttpError(409,`No workspace root is available for "${p}"`,{code:'workspace_unavailable'});
 }
 
 // Resolve a repo-relative path and refuse anything that escapes the project root. Read-only use only.
@@ -153,6 +165,54 @@ export function buildTools() {
       ctx.store.audit({ event: 'index', user: t.user_id, project: a.project, ...stats, errors: undefined });
       return stats;
     });
+
+  add('synaptree_map_codebase', 'Map source declarations, dependencies and calls for a local repository into the graph.',
+    { targetPath:z.string(), project:project.optional() },
+    async (ctx, a) => {
+      const root = path.resolve(ctx.cfg.workspaceRoot || process.cwd(), a.targetPath);
+      const stat = await fs.stat(root).catch(() => null);
+      if (!stat?.isDirectory()) throw new HttpError(400, `targetPath is not an existing directory: ${root}`);
+      const projectName = a.project || path.basename(root);
+      const t = tenant(ctx, projectName);
+      setMeta(ctx, projectName, { root });
+      const result = await ingestRepository(ctx.db, t, root, { ignore:ctx.cfg.ignore || [] });
+      let watching = false;
+      if (ctx.astWatchers instanceof Map) {
+        const key = `${ctx.tenant.user_id}/${projectName}`;
+        const previous = ctx.astWatchers.get(key);
+        if (!previous || previous.root !== root) {
+          if (previous) { await previous.watcher.close(); await previous.memoryWatcher?.close(); }
+          try {
+            const watcher = startAstWatcher(ctx, { root, project:projectName });
+            const memoryWatcher = startMemoryWatcher(ctx, { root, project:projectName });
+            ctx.astWatchers.set(key, { root, watcher, memoryWatcher });
+          } catch (err) {
+            ctx.astWatchers.delete(key);
+            console.error(`[synaptree-ast-watch] not started: ${err.message}`);
+          }
+        }
+        watching = ctx.astWatchers.has(key);
+      }
+      ctx.store.audit({ event:'map_codebase', user:t.user_id, project:projectName, root,
+        files:result.files, changed:result.changed, skipped:result.skipped, removed:result.removed,
+        nodes:result.nodes, edges:result.edges, errors:result.errors.length });
+      return { project:projectName, root, ...result, errors:result.errors.slice(0,20), watching };
+    });
+
+  add('synaptree_record_decision', 'Save and index a project decision as local semantic memory.', {
+    title:z.string().min(1).max(200), content:z.string().min(1).max(200000), relatedComponents:z.array(z.string()).max(50), project:project.optional(),
+  }, async (ctx,a) => {
+    const name=a.project||process.env.SYNAPTREE_PROJECT||path.basename(ctx.cfg.workspaceRoot||process.cwd());
+    const root=memoryRoot(ctx,name);const t=tenant(ctx,name);
+    try{return await writeDecision(ctx,t,root,a);}catch(e){if(e.status)throw new HttpError(e.status,e.message,{code:e.code,file:e.file});throw e;}
+  });
+
+  add('synaptree_search_memory', 'Search local decision and documentation memory by meaning and code relationships.', {
+    query:z.string().min(1).max(2000), targetComponentName:z.string().min(1).max(500), project:project.optional(), limit:z.number().int().min(1).max(20).optional(),
+  }, async (ctx,a) => {
+    const name=a.project||process.env.SYNAPTREE_PROJECT||path.basename(ctx.cfg.workspaceRoot||process.cwd());
+    return searchMemory(ctx.db,tenant(ctx,name),{...a},ctx.embedder);
+  });
 
   add('index_status', 'Counts and sync/staleness state for one project.', { project },
     async (ctx, a) => {

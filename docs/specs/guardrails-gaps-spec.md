@@ -1,6 +1,6 @@
 # Guardrails gaps: implementation specification
 
-Status: APPROVED v2 (2026-11-13). Reviewed by the six EGM lenses (design, codebase-details, zoom-out, comprehension, implementation-readiness, structural) and the synthesizer; all accepted findings are folded in. The user approved all eight open points in section 7 as recommended.
+Status: sections 0 to 8 APPROVED v2 (2026-11-13); section 9 is APPROVED with the Neo4j amendment (see its own status line). Sections 0 to 8 were reviewed by the six EGM lenses (design, codebase-details, zoom-out, comprehension, implementation-readiness, structural) and the synthesizer; all accepted findings are folded in. The user approved all eight open points in section 7 as recommended.
 Scope: the four remaining gaps in the uncommitted guardrails work (`src/guardrails.js`, `src/store.js`, `src/tools.js`, `src/mcp.js`), plus one prerequisite the review found (G0).
 
 ## 0. Decisions carried in from the earlier round
@@ -361,3 +361,198 @@ Must not change: the `guard` wrapper contract, the `HttpError` and `GuardError` 
 | Test churn from the four-key `blockers` shape and new gates | The full list of changed assertions is in section 2; new HUD fragments are conditional so other exact-string tests stay valid. |
 | Legacy projects blocked by the new orphan rule | Legacy decisions read as `scope: 'project'`; covered by a test. |
 | Multi-host replicas sharing a volume; Docker bind-mount `O_EXCL` | Declared unsupported; needs a database-backed store. |
+
+## 9. Anti-sprawl, pinned manifests, and the Semgrep gate
+
+Status: APPROVED v2 (2026-11-28), revised after one EGM review (six lenses and a synthesizer; 5 blocker, 13 major, 1 nit findings applied). Amended at approval: manifests are stored in Neo4j instead of `store.json` (9.0, 9.4, 9.5); that amendment is not reviewed. Sections 0 to 8 stay approved and unchanged except where 9.7 says otherwise.
+
+### 9.0 Decisions and departures from the brief
+
+Chosen by the user: manifests live in Neo4j; guardrail state, the ledger and the lock stay in the existing JSON `Store`; the validator is an MCP tool plus a Claude Code hook; the server runs Semgrep; the gates are always on.
+
+| Brief says | This spec does | Why |
+|---|---|---|
+| TypeScript, `src/guardrails/path-validator.ts` | Plain ESM in `src/path-validator.js`, `src/manifests.js`, `src/scan-gate.js`, `src/git.js` | The repo is JavaScript with a flat `src/` |
+| SQLite / `sqlite-vec` knowledge store | Pinned manifests as Neo4j `Manifest` nodes | No such SQLite store exists (section 0); Neo4j is already the graph store |
+| `search_knowledge`, `search_symbols` | `search_graph`, `search_code`, `get_repo_contracts` count as a lookup | Those tools do not exist |
+| Check inside the `O_EXCL` pipeline before file creation | The decision and its ledger entry run inside `mutate` (under the store lock). The block itself happens in the hook | The server never writes repository files |
+| Ruff / Biome | `npm test` and the Semgrep scan | No linter is configured; adding one is out of scope |
+
+### 9.1 Path rules
+
+`validateTargetPath(relPath, operation, facts)` is pure and synchronous. `operation` is `create` or `modify`; `facts = { utilDirExists, hasLookup }`. It returns `{ allowed, code, message }` and never throws for a blocked path.
+
+Normalization: backslashes become `/`, `.` and `..` are resolved, matching is case-insensitive. A path outside the project root is ignored by the hook and is a 400 for the MCP tool. `modify` is always allowed.
+
+`doc/`, `docs/`, `script/`, `scripts/`, `src/utils/`, `src/lib/`, `.claude/` and the named Markdown exceptions are relative to the project root. `helpers`, `common` and `misc` match a directory segment at any depth.
+
+Static rules for `create`, first match wins:
+
+| Code | Rejects |
+|---|---|
+| `stray_markdown` | `*.md` outside `doc/` and `docs/`, except root `README.md`, `CLAUDE.md`, `AGENTS.md`, `CHANGELOG.md`, `scripts/README.md`, and `.claude/**` |
+| `adhoc_script` | Any file under `script/`; under `scripts/`, at any depth, a basename starting `test_`, `check_`, `verify_` or `debug_`. The message says to put formal tests in `tests/` |
+| `parallel_utils` | A `helpers/`, `common/` or `misc/` segment while `src/utils/` or `src/lib/` exists |
+
+Lookup rule, applied to every create the static rules allow:
+
+| Code | Rejects |
+|---|---|
+| `lookup_required` | A file under `src/utils/`, `src/lib/`, `scripts/` (including `scripts/README.md`), `doc/` or `docs/` when the session has no recorded lookup. The message says to call `get_repo_contracts` and read `manifest/shared-primitives` and `manifest/doc-index` |
+
+### 9.2 Ledger, sessions, and `validate_path`
+
+State additions, defaulted when absent on old state:
+
+- `state.lookups[session] = { tool, at }`, the newest 200 sessions.
+- `state.checks[] = { path, operation, session, allowed, code, at }`, the newest 200.
+
+Every decision the store sees appends to `state.checks` inside `mutate` and returns the result (a throw would discard the entry). After the commit, `store.audit` records `path_allowed` or `path_blocked`; the audit file is not part of the transaction. Lookups and checks create guardrail state for an unknown project. `delete_project` also accepts a project that has only guardrail state (today a 404 when it is not indexed).
+
+Who records lookups:
+
+- The hook records each successful `search_graph`, `search_code` and `get_repo_contracts` call under Claude's `session_id`, only when the tool's `project` equals the hook's project.
+- `get_repo_contracts` also records when the caller passes `session_id`.
+- There is no connection-id fallback: the stdio transport has none.
+
+MCP tool `validate_path { project, path, operation, session_id? }` takes a root-relative path and computes `utilDirExists` from the stored index root. Without `session_id` the lookup rule is unsatisfied. With no usable root it returns 409 `workspace_unavailable`.
+
+### 9.3 Hook and guard transport
+
+`hooks/hooks.json` in the plugin runs `node ${CLAUDE_PLUGIN_ROOT}/scripts/guard-hook.mjs`:
+
+- `PreToolUse` on `Write|Edit`: a missing target is a `create`. Existing targets return at once, without contacting the store.
+- `PostToolUse` on `mcp__.*synaptree.*__(search_graph|search_code|get_repo_contracts)`: records the lookup.
+
+The task that builds the hook first verifies this schema, the matchers, exit codes and `session_id` against current Claude Code documentation.
+
+Identity: root is `git rev-parse --show-toplevel`, else the working directory. Project is `SYNAPTREE_PROJECT`, else the main checkout's folder name (also from a worktree). Tenant is the `userId` configured for the guard process. The hook computes the relative path and `utilDirExists`.
+
+Transport: `SYNAPTREE_GUARD_TRANSPORT` is `docker` (default) or `local`, with no automatic fallback, because the compose data is a named volume and a local run would use a different store.
+
+- `docker`: `docker exec -i <container from resolveContainer> node src/cli.js guard`.
+- `local`: `node src/cli.js guard`.
+- `guard` is dispatched before `boot()`, imports lazily, and loads only config and `Store`.
+- stdin: `{ op: "check"|"lookup", project, session, path, operation, utilDirExists, tool }`. stdout: one line, `{ v: 1, allowed, code, message }` or `{ v: 1, ok: true }`. It exits 0. Deadline 5 s.
+- Only valid `v: 1` JSON counts. The child's exit code is never passed on (an old image exits 2 for an unknown command).
+
+Anything else means the store is unreachable: the static rules still apply on the host, a lookup location is blocked with `store_unreachable`, and other creates pass without a ledger entry.
+
+Exit codes of the hook: only 2 blocks, with the message on stderr. The hook catches every error and enforces an overall deadline; an internal error during a create exits 2, anything else exits 0.
+
+Limits: files created through a shell are not seen at write time (9.5 catches static violations at finish). Codex has no hook, so the validator is advisory there. Session ids are self-asserted.
+
+### 9.4 Pinned manifests
+
+Exactly three ids, each returned with `pinned: true`. No tool deletes or evicts one; `delete_project` removes them with the project.
+
+Storage: label `Manifest`, unique on `(user_id, repo_name, id)`, properties `content` (JSON string), `version`, `updated`. Seeding uses `MERGE ... ON CREATE SET`. The version check and the write are one Cypher statement. `upsert_manifest` is audited after the write commits. If Neo4j fails, the two manifest tools return 503 `manifest_unavailable` and no lookup is recorded.
+
+| Id | Content | Stored |
+|---|---|---|
+| `manifest/directory-contract` | Allowed locations per file kind, banned patterns, exceptions, lookup locations | No. Computed from the validator constants on every read, so it cannot drift |
+| `manifest/shared-primitives` | `{ rule_of_three, entries: [{ name, kind, path }] }`; `kind` is `config`, `http_client`, `logger`, `validator` or `formatter` | Neo4j `Manifest` |
+| `manifest/doc-index` | `{ entries: [{ topic, path }] }`; normalized `path` and case-insensitive `topic` are each unique | Neo4j `Manifest` |
+
+Seeding is idempotent: it creates only missing stored manifests, at `version: 1` with empty `entries`, and never overwrites. `rule_of_three` is an unenforced string (max 500), seeded "Extract a shared primitive at the third use." Limits: 200 entries; `name` 120, `topic` 200, `path` 300 characters.
+
+- `get_repo_contracts { project, session_id? }` seeds, records the lookup when `session_id` is given, and returns `{ manifests: { <id>: { pinned, version?, updated?, content } } }`.
+- `upsert_manifest { project, id, content, expected_version }` replaces the content, bumps `version`, audits `manifest_updated`, and returns `{ id, version, updated }`. Errors: 400 `invalid_manifest`, 400 `manifest_readonly`, 409 `version_conflict`.
+
+### 9.5 Completion-lock gate
+
+**Baseline.** Entering `implementation` sets `state.baseline = HEAD` only if unset; a git failure does not block entry. Backward moves and reopening keep it. A successful finish moves it to the scanned HEAD; it is never cleared. `finish_project` accepts `base` with `reason` only while the baseline is unset or invalid; `base` must be an ancestor of HEAD and differ from it, else 400 `invalid_base`. Audit `baseline_set` or `baseline_reset`.
+
+**Modified files.** Diff from `merge-base(baseline, HEAD)`, which survives a rebase: `git diff --name-status -z --no-renames --relative <base>` plus `git ls-files -z --others --exclude-standard`. `git()` moves from `tools.js` to `src/git.js`, keeping `safe.directory`; `sha256` is reused.
+
+**Flow.** Both `finish_project` and `set_phase('complete')`:
+
+1. Refuse without scanning when the phase is not `implementation`.
+2. Outside the store lock: take a snapshot `{ base, head, files: [{ path, status, sha256 }], rules_sha }`, run Semgrep, snapshot again.
+3. First `mutate`: store `state.scan = { at, ...snapshot, blocking, findings }` (50 findings at most).
+4. Second `mutate`: `enforceImplementationProgress(s, gate)`, then the phase change. Two commits are needed so that a refused finish keeps the recorded scan.
+
+There is no separate scan tool and no cached result. Git, Semgrep and the `manifest/doc-index` read from Neo4j finish before any `mutate`; `mutate` and `setPhase` stay synchronous. Tests inject `ctx.gate = { snapshot(root, base), scan(root, files) }`; the defaults are in `src/scan-gate.js`.
+
+**Semgrep run.** Targets are added or modified (not deleted) `.js .jsx .mjs .cjs .ts .tsx .py` files, excluding `tests/fixtures/semgrep/**`. With no targets the scan passes without invoking Semgrep. Otherwise, without a shell, from the project root, in batches of 200:
+
+`$SYNAPTREE_SEMGREP_CMD scan --config <server rules> --json --metrics=off --disable-version-check --disable-nosem -- <files>`
+
+`SYNAPTREE_SEMGREP_CMD` (default `semgrep`) is an executable path. `SYNAPTREE_SCAN_TIMEOUT_MS` (default 45000) covers all batches. Exit 0 or 1 with parsable `results`, `errors` and `paths.scanned` is accepted. `blocking` counts results of severity `ERROR` anywhere in a target file. Findings are `{ rule, path, line, severity, message }`. The task that adds the rules verifies these flags, and how default ignore files treat listed targets, on the pinned version.
+
+**Static path check.** The static rules of 9.1 (not the lookup rule) run on files added since the base, including untracked ones.
+
+**Doc index.** Every added `.md` under `doc/` or `docs/`, and every added `.js .mjs .cjs .ts .py .sh .ps1` under `scripts/`, needs a `manifest/doc-index` entry for its path.
+
+**Errors.** All failures are collected into the existing 409 `finish_blocked` and audited:
+
+| Reason | Detail | Condition |
+|---|---|---|
+| `workspace_unavailable` | `cause` | Index root unset or inaccessible, or not a git repository |
+| `baseline_invalid` | `base` | No baseline and no `base`, or no merge base |
+| `scan_unavailable` | `cause` | Missing binary, timeout, unparsable output, or any entry in `errors` |
+| `scan_incomplete` | `paths` | A target is absent from `paths.scanned` |
+| `scan_stale` | `paths` | The path set, a file hash, the rules hash or the baseline changed during the scan |
+| `scan_findings` | `blocking`, `findings` (20 at most) | `blocking > 0` |
+| `path_violation` | `items` | An added file breaks a static rule |
+| `manifest_outdated` | `paths` | A required doc-index entry is missing |
+| `manifest_unavailable` | `cause` | A doc-index entry is required and Neo4j cannot be read |
+
+### 9.6 Semgrep ruleset
+
+`rules/synaptree-dry-hygiene.yaml`, read from the server's own directory so a project cannot edit the rules that gate it.
+
+| Rule | Severity | Flags | Excludes |
+|---|---|---|---|
+| duplicate function body (JS/TS, Python) | ERROR | Identical bodies under different names **in one file**. Semgrep cannot compare across files | none |
+| direct env access | ERROR | `process.env`, `os.environ`, `os.getenv` | `src/config.js`, `src/config/**` |
+| standalone HTTP client | ERROR | `axios.create`, `httpx.AsyncClient`, `requests.Session` | `src/lib/http-client.*` |
+| URL literal | WARNING | Hardcoded `http://` or `https://` string | `src/config.js`, `src/config/**`, `tests/**` |
+
+The duplicate-body rule is spiked first. If Semgrep cannot express it reliably, work stops and the user decides.
+
+### 9.7 Changes to earlier sections
+
+| Section | Change |
+|---|---|
+| 4, state rules | In `complete`, `validate_path`, lookup recording, `get_repo_contracts` seeding and `upsert_manifest` are also allowed |
+| 4, completion | Writes `state.scan` and `state.baseline`; gains the reasons in 9.5 |
+| Phase changes | Entering `implementation` records the baseline; `setPhase` receives gate data computed beforehand |
+| Tools | `finish_project` gains optional `base`, `reason`; new `validate_path`, `get_repo_contracts`, `upsert_manifest`; `delete_project` accepts guardrail-only projects |
+| New surfaces | `ctx.gate`, CLI mode `guard`, plugin hooks |
+
+### 9.8 Consequences
+
+- Every project must be indexed, be a git repository and have a baseline before it can finish. Semgrep is needed only when there are targets.
+- With the plugin enabled, the hook applies in every repository and creates guardrail state there.
+- Existing violations block when their file is modified. Here `process.env` in `src/cli.js`, `src/launcher.js`, `src/store.js`, `src/watcher.js` and `src/llm.js` is outside the excluded config paths.
+- The Docker image must contain a pinned Semgrep and `rules/`, and give user `node` a writable home.
+
+### 9.9 Tasks (one at a time, in order)
+
+Each task is merged only with `npm test` passing, within its tool-call limit, and changes nothing listed in section 6 beyond 9.7.
+
+| Task | Files | Tests | Depends on | Needs permission | Limit |
+|---|---|---|---|---|---|
+| P1 Validator, ledger records, manifests, three tools | `src/path-validator.js`, `src/manifests.js` (new), `src/guardrails.js`, `src/tools.js`, `src/db.js`, `src/constants.js` | `tests/unit/path-validator.test.js`, `tests/unit/manifests.test.js` | none | no | 45 |
+| P2 CLI `guard` and hook | `src/cli.js`, `scripts/guard-hook.mjs`, `hooks/hooks.json` (new) | `tests/unit/guard-hook.test.js` | P1 | no | 40 |
+| P3 Ruleset | `rules/synaptree-dry-hygiene.yaml`, `tests/fixtures/semgrep/` | `tests/unit/semgrep-rules.test.js`, skipped without Semgrep | none | Install Semgrep | 30 |
+| P4 Gate | `src/scan-gate.js`, `src/git.js` (new), `src/guardrails.js`, `src/tools.js` | `tests/unit/scan-gate.test.js`; fake `ctx.gate` in `finish-project.test.js`; run `guardrails.test.js` and edit only if it fails | P1, P3 | no | 45 |
+| P5 Image and docs | `Dockerfile`, `README.md`, `CHANGELOG.md`, this file | full `npm test`, image check | all | Pull and build images | 25 |
+
+Required test cases: both transports and each unreachable case; an old image; session mismatch; baseline set, reset and rebase; no targets; `nosemgrep` comment, ignored file and edit during a scan; version conflict; path violation.
+
+Outside this repository and needing separate permission: installing Semgrep locally, pulling or building images, and any edit to `~/.docker/mcp` (the Docker MCP gateway configuration). The server's gate does not depend on the gateway.
+
+### 9.10 Risks and open points
+
+Risks: finishing takes as long as the scan; the hook can fail open if Claude Code itself stops it; rolling back means restoring the previous image and disabling the plugin hook together.
+
+Open points, with the default this draft takes:
+
+1. Findings count for whole modified files, not only added lines.
+2. The ledger records creates the hook sends; modifies and unreachable-store passes are not logged. This is an exception to "log every decision".
+3. The hook creates guardrail state in every repository where it runs.
+4. An agent-supplied `base` can narrow a scan when no valid baseline exists; it is audited.
+5. No `record_scan` tool: finishing runs and records the scan, with a 45 s limit.
+6. URL literals warn instead of blocking.
