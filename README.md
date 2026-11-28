@@ -96,6 +96,7 @@ NEO4J_DATABASE                 server default           Database name
 PORT / HOST                    8787 / 127.0.0.1         HTTP bind (the Docker image binds 0.0.0.0)
 SYNAPTREE_TOKEN                (none)                   Require a bearer token on /sse, /api/v1
 SYNAPTREE_USER_ID              default                  Tenant id
+SYNAPTREE_TOOLS                all                      MCP tool list. core keeps only locate, check_changes, search, trace, architecture, index, validate_path and get_repo_contracts (drops the guardrail and task tools). Any other value stops startup. The HTTP API keeps every tool
 SYNAPTREE_DATA_DIR             ./data                   Settings, usage and saved connections
 SYNAPTREE_GRAMMARS_DIR         (none)                   Extra tree-sitter-<name>.wasm grammars
 SYNAPTREE_SUMMARIZE_ON_INDEX   off                      Local LLM writes summaries after indexing
