@@ -7,8 +7,9 @@ import { estimateTokens } from './llm.js';
 const day = () => new Date().toISOString().slice(0, 10);
 const MAX_FILES = 5;
 const FILE_CAP = 2000;
-export const TRACKED = ['get_code_snippet', 'search_graph', 'trace_path'];
+export const TRACKED = ['get_code_snippet', 'search_graph', 'trace_path', 'locate'];
 const resultFiles = (name, out) => name === 'get_code_snippet' ? [out?.file_path]
+  : name === 'locate' ? [out?.file_path, ...(out?.callers ?? []).map(r => r.file_path)]
   : name === 'search_graph' ? (out?.results ?? []).map((r) => r.file_path)
     : name === 'trace_path' ? (out?.nodes ?? []).map((r) => r.file_path) : [];
 

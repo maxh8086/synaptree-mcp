@@ -48,7 +48,7 @@ test('get_architecture is not measured and old key is untouched', async () => {
   const { ctx, store } = setup();
   store.set('token_savings', { old: { search_graph: { calls: 99 } } });
   await runTool(ctx, 'get_architecture', { project: 'p' });
-  assert.deepEqual(TRACKED, ['get_code_snippet', 'search_graph', 'trace_path']);
+  assert.deepEqual(TRACKED, ['get_code_snippet', 'search_graph', 'trace_path', 'locate']);
   assert.equal(savingsSummary(store).calls, 0);
   assert.deepEqual(store.get('token_savings'), { old: { search_graph: { calls: 99 } } });
 });
@@ -70,6 +70,15 @@ test('net saved never goes negative; failed calls and REST calls are not tracked
   const { ctx: c, store: s } = setup({ list: list('missing.js') });
   await callTool(c, 'search_graph', { project: 'p' });
   assert.equal(savingsSummary(s).saved, 0);
+});
+
+test('locate credits only the definition and displayed caller files', async () => {
+  const { ctx } = setup();
+  const { measure } = await import('../../src/savings.js');
+  const credit = async out => (await measure(ctx, 'locate', { project: 'p' }, out)).candidates.map(f => path.basename(f.abs));
+  assert.deepEqual(await credit({ file_path: 'f1.js', callers: list('f2.js', 'f1.js') }), ['f1.js', 'f2.js']);
+  assert.deepEqual(await credit({ matches: list('f0.js') }), []);
+  assert.deepEqual(await credit({ hits: list('f0.js') }), []);
 });
 
 test('get_usage exposes savings', async () => {

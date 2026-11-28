@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { z } from 'zod';
-import { ROOT_LABEL, NODE_LABELS, EDGE_TYPES, PRODUCED_EDGE_TYPES, DEFAULT_IGNORE_DIRS, assertEdge } from './constants.js';
+import { ROOT_LABEL, NODE_LABELS, EDGE_TYPES, PRODUCED_EDGE_TYPES, assertEdge } from './constants.js';
 import { sha256, walk } from './indexer.js';
 import { HttpError, headSha, meta, pkey, refreshIndex, setMeta } from './refresh.js';
 import { langForFile } from './langs.js';
@@ -21,6 +21,7 @@ import { startMemoryWatcher } from './memory-watcher.js';
 import { recordDecision as writeDecision, searchMemory } from './memory.js';
 import { normalizeTargetPath } from './path-validator.js';
 import { DIRECTORY_MANIFEST_ID, SHARED_PRIMITIVES_ID, DOC_INDEX_ID, directoryContract, initialManifestRows, parseManifestRecord, validateManifest } from './manifests.js';
+import { locate, readLines, searchText, TEST_PATH } from './locate.js';
 import { git } from './git.js';
 import { runCompletionGate } from './scan-gate.js';
 
@@ -74,18 +75,6 @@ function memoryRoot(ctx, p) {
   throw new HttpError(409,`No workspace root is available for "${p}"`,{code:'workspace_unavailable'});
 }
 
-// Resolve a repo-relative path and refuse anything that escapes the project root. Read-only use only.
-function safeJoin(root, rel) {
-  const full = path.resolve(root, rel);
-  if (full !== root && !full.startsWith(path.resolve(root) + path.sep)) throw new HttpError(400, 'path escapes project root');
-  return full;
-}
-
-async function readLines(root, rel, from, to) {
-  const text = await fs.readFile(safeJoin(root, rel), 'utf8');
-  return text.split(/\r?\n/).slice(Math.max(0, from - 1), to).join('\n');
-}
-
 async function completeProject(ctx, projectName, root, base, reason) {
   const current = getState(ctx, projectName);
   if (current.phase !== 'implementation') throw new GuardError(409, 'project can finish only from implementation', { code:'finish_blocked', reasons:[{code:'wrong_phase',phase:current.phase}] });
@@ -119,24 +108,6 @@ async function completeProject(ctx, projectName, root, base, reason) {
   if (out.previous !== out.phase) ctx.store.audit({ event:'phase_changed', user:ctx.tenant.user_id, project:projectName, from:out.previous, to:out.phase });
   ctx.store.audit({ event:'project_finished', user:ctx.tenant.user_id, project:projectName, from:out.previous });
   return out;
-}
-// Patterns whose JS RegExp meaning differs from POSIX ERE stay on the JS path.
-const JS_ONLY = /\(\?|\\[dDtnrfvu0-9xcpk]/;
-
-async function gitGrep(root, pattern, limit) {
-  if (JS_ONLY.test(pattern)) return null;
-  const excl = DEFAULT_IGNORE_DIRS.filter((d) => !d.includes('/')).map((d) => `:(exclude)**/${d}/**`);
-  const out = await git(root, ['grep', '-n', '-I', '-i', '-E', '--untracked', '-e', pattern, '--', '.', ...excl], 20_000);
-  if (out === null) return null;
-  const matches = [];
-  let more = false;
-  for (const line of out.split(/\r?\n/)) {
-    const m = /^(.+?):(\d+):(.*)$/.exec(line);
-    if (!m || m[3].length > 500 || !langForFile(m[1])) continue;
-    if (matches.length >= limit) { more = true; break; }
-    matches.push({ file: m[1], line: Number(m[2]), text: m[3].trim().slice(0, 200) });
-  }
-  return { matches, more };
 }
 
 function isStoredFileRefs(value) {
@@ -178,11 +149,11 @@ async function traceRows(ctx, p, qn, { direction = 'both', depth = 2, edge_types
   return ctx.db.run(
     `MATCH (s:${ROOT_LABEL} {user_id:$u, repo_name:$r, qualified_name:$q})
      MATCH path = (s)${pat}(m:${ROOT_LABEL} {user_id:$u, repo_name:$r})
-     WHERE $tests OR m.file_path IS NULL OR NOT (m.file_path =~ '(?i)(^|.*/)(tests?|__tests__|spec)/.*|.*\\\\.(test|spec)\\\\.[a-z]+$')
+     WHERE $tests OR m.file_path IS NULL OR NOT (m.file_path =~ $testPath)
      WITH m, min(length(path)) AS hops
      RETURN m.qualified_name AS qualified_name, m.name AS name, labels(m) AS labels, m.file_path AS file_path, m.start_line AS start_line, m.end_line AS end_line, hops
      ORDER BY hops, name LIMIT 200`,
-    { u: ctx.tenant.user_id, r: p, q: qn, tests: !!include_tests });
+    { u: ctx.tenant.user_id, r: p, q: qn, tests: !!include_tests, testPath: TEST_PATH });
 }
 
 async function listProjectRows(ctx) {
@@ -342,25 +313,12 @@ export function buildTools() {
       return { results: rows, offset: off, limit: lim, has_more: rows.length === lim };
     }, C.renderSearchGraph);
 
+  add('locate', 'Find a symbol, its code and its direct callers in one lookup.',
+    { project, symbol: z.string().min(1), include_tests: z.boolean().default(false) }, locate, C.renderLocate);
+
   add('search_code', 'Regex/literal search over the indexed repository files on disk (read-only).',
     { project, pattern: z.string().min(1), limit: z.number().int().min(1).max(200).optional() },
-    async (ctx, a) => {
-      const root = rootOf(ctx, a.project);
-      const limit = a.limit ?? 50;
-      const g = await gitGrep(root, a.pattern, limit);
-      if (g) return { matches: g.matches, ...(g.more ? { truncated: true } : {}) };
-      let re;
-      try { re = new RegExp(a.pattern, 'i'); } catch { re = new RegExp(a.pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i'); }
-      const out = [];
-      for await (const full of walk(root)) {
-        const lines = (await fs.readFile(full, 'utf8').catch(() => '')).split(/\r?\n/);
-        for (let i = 0; i < lines.length && out.length < limit; i++) {
-          if (re.test(lines[i])) out.push({ file: path.relative(root, full).split(path.sep).join('/'), line: i + 1, text: lines[i].trim().slice(0, 200) });
-        }
-        if (out.length >= limit) break;
-      }
-      return { matches: out };
-    }, C.renderSearchCode);
+    (ctx, a) => searchText(rootOf(ctx, a.project), a.pattern, a.limit ?? 50), C.renderSearchCode);
 
   add('get_code_snippet', 'Return the source of a symbol by qualified name (disk first, stored source as fallback; read-only).', { project, qualified_name: z.string() },
     async (ctx, a) => {
@@ -661,7 +619,7 @@ export function buildTools() {
     async (ctx, a) => {
       try { return ctx.llm.save(a); } catch (e) { throw new HttpError(400, e.message); }
     });
-  add('get_usage', 'LLM token usage for today against the daily budget, plus a rough estimate of tokens saved by get_code_snippet, search_graph and trace_path (capped, each file once per day, net of replies); get_architecture is not counted.', {},
+  add('get_usage', 'LLM token usage for today against the daily budget, plus a rough estimate of tokens saved by get_code_snippet, search_graph, trace_path and locate (capped, each file once per day, net of replies); get_architecture is not counted.', {},
     async (ctx) => ({ ...ctx.llm.usage(), savings: savingsSummary(ctx.store) }));
 
   // ---- ERD: read-only. Connection secrets are sealed server-side and never returned. ----

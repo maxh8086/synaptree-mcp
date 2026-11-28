@@ -57,6 +57,7 @@ Graph size (nodes / edges)     587 / 1,961     2,054 / 6,268   666 / 1,288
 
 ```
 Tool               Answers                                  How an LLM uses it
+locate             Where is X defined and who calls it?     Simple or qualified name in; code and direct callers out
 search_graph       Where is symbol X defined?               Name or pattern in, TSV of qualified names out
 search_code        Which files mention this text?           Regex in, file:line:text lines out
 get_code_snippet   What does this function look like?       Qualified name in, only that symbol's lines out
@@ -361,7 +362,7 @@ Set `SYNAPTREE_ROOT=/workspace/<repo>` when the server runs in Docker, and `SYNA
 ## Tools
 
 Indexing and graph: `index_repository`, `list_projects`, `index_status`, `snooze_project`,
-`delete_project`, `search_graph`, `search_code`, `get_code_snippet`, `trace_path`, `query_graph`
+`delete_project`, `locate`, `search_graph`, `search_code`, `get_code_snippet`, `trace_path`, `query_graph`
 (read-only, writes return 403), `get_architecture`, `get_graph_schema`, `detect_changes`,
 `manage_adr`, `ingest_traces`, `annotate_element`, `get_annotations`, `export_graph`, `import_graph`.
 
@@ -380,7 +381,7 @@ generate annotations (`summarize_symbol`), are exempt. All limits are editable i
 `set_llm_settings`; the defaults are conservative.
 
 Tokens saved (an estimate, not a measurement): successful MCP calls to `get_code_snippet`,
-`search_graph` and `trace_path` record reply text actually sent (compact or JSON plus HUD, estimated
+`search_graph`, `trace_path` and `locate` record reply text actually sent (compact or JSON plus HUD, estimated
 at ~4 chars/token) and a baseline credit for up to the first five distinct result files per call,
 at most 2,000 tokens per file. Each resolved file path is credited once per day across tools and
 calls; `get_architecture` is not counted. Net saved is `max(0, total baseline - total response)`;
@@ -434,7 +435,7 @@ Three tools support repository hygiene: `validate_path` checks a root-relative c
 
 For creates, path validation rejects paths outside the repository, stray Markdown (except approved root files and `.claude/`), ad hoc scripts, parallel `helpers`/`common`/`misc` folders when `src/utils/` or `src/lib/` exists, and files in lookup locations until `get_repo_contracts` has been read. Existing-file modifications only need to stay inside the repository. The guard does not intercept shell writes.
 
-The Synaptree Claude Code plugin hook checks new `Write` and `Edit` targets and records successful contract lookups after `search_graph`, `search_code` or `get_repo_contracts`. It blocks static path violations and uses the store check for lookup locations. A refusal is returned to Claude Code; path decisions and lookup records are audited by the server. If the store cannot be reached, static rules still apply, lookup-location creates are blocked with `store_unreachable`, and other creates pass without a ledger record. Disable the Synaptree plugin in Claude Code to disable its hook; this also disables the plugin's MCP server.
+The Synaptree Claude Code plugin hook checks new `Write` and `Edit` targets and records successful contract lookups after `search_graph`, `search_code`, `locate` or `get_repo_contracts`. It blocks static path violations and uses the store check for lookup locations. A refusal is returned to Claude Code; path decisions and lookup records are audited by the server. If the store cannot be reached, static rules still apply, lookup-location creates are blocked with `store_unreachable`, and other creates pass without a ledger record. Disable the Synaptree plugin in Claude Code to disable its hook; this also disables the plugin's MCP server.
 
 The hook uses `SYNAPTREE_GUARD_TRANSPORT=docker` by default; set it to `local` to run `node src/cli.js guard` from the Synaptree checkout, which requires that local install to be available. There is no automatic fallback between transports. In Docker mode, `SYNAPTREE_COMPOSE_FILE` can specify the Compose file; by default the hook uses `docker-compose.yml` at the Synaptree checkout root.
 

@@ -117,3 +117,25 @@ export function renderChanges(out) {
   if (out.stale) lines.push('# index is behind: run index_repository');
   return lines.join('\n');
 }
+
+export function renderLocate(o) {
+  const lines = o.note ? [o.note] : [];
+  if (o.hits) {
+    lines.push('# no match', ...o.hits.map(h => `${h.file}:${h.line}: ${h.text}`));
+    if (o.more_hits) lines.push('# more text matches');
+  } else if (o.matches) {
+    for (const m of o.matches) lines.push(`${m.qualified_name}\t${m.file_path}:${m.start_line} ${m.signature}`.trimEnd());
+    if (o.more_matches) lines.push(`# +${o.more_matches} more matches`);
+  } else {
+    lines.push(`${o.file_path}:${o.start_line}-${o.end_line} ${o.qualified_name}`, o.code);
+    if (o.more_lines) lines.push(`# ... ${o.more_lines} more lines`);
+    if (o.stored_cut) lines.push('# stored copy cut at 8192 characters');
+    lines.push(`callers ${o.caller_count}` + (o.hidden ? ` (+${o.hidden} in tests)` : ''));
+    for (const c of o.callers) {
+      lines.push(`${c.file_path}:${c.lines.join(',') || c.start_line} ${c.name}${c.ambiguous ? '?' : ''}` + (c.text ? ': ' + c.text : ''));
+    }
+    if (o.caller_count > o.callers.length) lines.push(`# +${o.caller_count - o.callers.length} more callers`);
+    if (o.definitions > 3) lines.push(`# callers may be incomplete: ${o.definitions} definitions share this name; check search_code`);
+  }
+  return lines.join('\n');
+}
