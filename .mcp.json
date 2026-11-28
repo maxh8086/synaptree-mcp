@@ -1,8 +1,0 @@
-{
-  "mcpServers": {
-    "synaptree": {
-      "command": "node",
-      "args": ["${CLAUDE_PLUGIN_ROOT}/src/launcher.js"]
-    }
-  }
-}
