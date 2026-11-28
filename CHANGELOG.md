@@ -9,6 +9,7 @@
 - JavaScript and TypeScript AST graph built with Babel, with `IMPORTS`, `EXPORTS`, `IMPLEMENTS` and `CALLS` edges: new tool `synaptree_map_codebase`, a file watcher that keeps it current, and `npm run graph:ingest`.
 - Semantic memory: new tools `synaptree_record_decision` (writes Markdown to `.synaptree/memory/` and indexes it) and `synaptree_search_memory` (vector similarity plus code relationships), a header-preserving Markdown chunker and a memory-folder watcher.
 - New variables `SYNAPTREE_AST_WATCH`, `SYNAPTREE_MODEL_DIR` and `SYNAPTREE_EMBED_DTYPE`.
+- Optional `docker-compose.memory.yml`, a writable `.synaptree/memory/` mount for one project, and a `.dockerignore`.
 - Guardrails for agents: new tools `record_decision`, `set_phase`, `create_doc`, `link_doc`, `manage_ledger`, `complete_doc` and `guardrail_status`. Project-scoped MCP responses get a one-line status line (HUD) once the project has guardrail state. Per-project state is kept in the synaptree store, not in the repository.
 - Guardrails: new tools `get_scoped_node`, `claim_task` and `finish_project`, and a new terminal `complete` phase, reachable only from `implementation`.
 - Guardrails: decision scope (`doc` or `project`), `applies_to` on `record_decision`, and `decisions` on `create_doc` and `link_doc`, with an orphan gate (`orphan_decisions`, `unmanifested_docs`). Legacy decisions without a scope count as project-scoped.
@@ -16,6 +17,7 @@
 
 ### Changed
 
+- The Docker image is based on `node:22-bookworm-slim` instead of Alpine, installs no CUDA files, and is larger (about 980 MB instead of 450 MB).
 - The store is now safe across processes: writes take a lock file and reload the store under it.
 - The store constructor and reads fail with 503 `store_unreadable` on a corrupt `store.json` instead of silently starting empty.
 - `gate_blocked` blockers have four keys: `pending_decisions`, `unlinked_docs`, `orphan_decisions` and `unmanifested_docs`.
@@ -24,6 +26,7 @@
 
 ### Fixed
 
+- Local embeddings failed to load in the Alpine image (`ld-linux-x86-64.so.2` not found).
 - The store now saves via a temp file and rename, so a crash cannot truncate `store.json`.
 - The plugin launcher looks up the synaptree container by its compose service label (`docker compose ps -q synaptree`) instead of a fixed name. A stale hash-prefixed container no longer breaks the bridge. `SYNAPTREE_CONTAINER` still overrides the lookup.
 - The default data directory is anchored to the repository root, not the process working directory. A server launched from `C:\Windows\System32` no longer fails with `EPERM` creating its store. `SYNAPTREE_DATA_DIR` still overrides it.

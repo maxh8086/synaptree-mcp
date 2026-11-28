@@ -1,0 +1,10 @@
+.git
+.env
+.env.*
+data/
+**/node_modules/
+**/*.log
+.claude/
+.synaptree/
+demo-erd.db
+dist-client/
