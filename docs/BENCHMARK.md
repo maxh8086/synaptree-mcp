@@ -143,3 +143,25 @@ Reading it:
 Recommendation: keep `llama3.2:3b-16k` for `SYNAPTREE_SUMMARIZE_ON_INDEX` and review. Move to `llama3.1:8b` only for an occasional deep review where waiting is acceptable. No config change is required.
 
 Caveats: single machine, regex scoring, short prompts, one temperature. The 1B-class result is a lower bound, not a ceiling.
+
+## Synaptree reply tokens against plain search (2026-11-28)
+
+Run with `node scripts/benchmark-tokens.mjs` against the running server container. Tokens are characters / 4.
+This is the baseline for the Phase 4 steps in `docs/specs/phase4-findings-spec.md`.
+
+| Task | Synaptree | Plain search |
+| --- | ---: | ---: |
+| Find and read a function (5) | 1999 | 2430 |
+| Find callers (5) | 468 | 601 |
+| Text search (2) | 1598 | 1955 |
+| Project overview (1) | 378 | 1002 |
+| Total | 4443 | 5988 |
+
+- Saving on replies: 26%.
+- Tool definitions: 53 tools, 7416 tokens per session.
+- Second `index_repository` call, with nothing changed: 642 ms.
+- Commit `dd8dacb`, with the new spec and script not yet committed. `search_code` includes untracked files and
+  `git grep` does not, so the text-search row is 143 tokens higher than the first measurement (1455, total 4300,
+  saving 28%). Compare later runs with a clean working tree.
+- The plain-search figures assume the exact symbol name is already known. Caller lists are not checked for
+  completeness here.
