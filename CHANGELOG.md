@@ -24,9 +24,11 @@
 - `gate_blocked` blockers have four keys: `pending_decisions`, `unlinked_docs`, `orphan_decisions` and `unmanifested_docs`.
 - `link_doc` `parent` is optional. At least one of `parent`, `decisions` or `remove_decisions` is required.
 - In `implementation`, setting a task `IN_PROGRESS` through `manage_ledger` requires `agent_id`.
+- `index_repository` no longer stops at a file it cannot read: the other files are indexed and the reply carries `not_removed`.
 
 ### Fixed
 
+- A folder that cannot be read, or an empty mounted root, no longer purges its files from the index. After any read error, or when no files are found while the index has some, nothing is deleted and the `index_repository` reply says why in `not_removed`.
 - Files ignored by git (for example under `data/`) are no longer indexed or picked up by the file watchers, when git is available and the folder is a checkout. Re-index to purge ones indexed earlier. Files pushed by the sync client are not filtered.
 - `search_code` could return lines from gitignored files through its JavaScript fallback. The fallback now skips them.
 - The "tokens saved" estimate was heavily overstated. It no longer counts `get_architecture`, credits at most 5 files per call and 2,000 tokens per file, counts each file once per day, and subtracts all reply text actually sent. Totals recorded by the old method are no longer shown.

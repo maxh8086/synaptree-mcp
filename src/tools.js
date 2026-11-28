@@ -3,13 +3,13 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { z } from 'zod';
 import { ROOT_LABEL, NODE_LABELS, EDGE_TYPES, PRODUCED_EDGE_TYPES, DEFAULT_IGNORE_DIRS, assertEdge } from './constants.js';
-import { indexRepository, sha256, walk } from './indexer.js';
+import { sha256, walk } from './indexer.js';
+import { HttpError, headSha, meta, pkey, refreshIndex, setMeta } from './refresh.js';
 import { langForFile } from './langs.js';
 import * as C from './compact.js';
 import { estimateTokens } from './llm.js';
 import { savingsSummary } from './savings.js';
 import { summarizeEnabled, summarizeMissing } from './summarize.js';
-import { makeEmbedder } from './llm.js';
 import { DEFAULT_SYSTEM_PROMPT, renderPrompt } from './prompt.js';
 import { ERD_SYSTEM_PROMPT, buildPrompt, applyEnrichment } from './erd-ai.js';
 import { modelToGraph, digest, SCHEMA_ROOT } from './schema-graph.js';
@@ -24,16 +24,11 @@ import { DIRECTORY_MANIFEST_ID, SHARED_PRIMITIVES_ID, DOC_INDEX_ID, directoryCon
 import { git } from './git.js';
 import { runCompletionGate } from './scan-gate.js';
 
-export class HttpError extends Error {
-  constructor(status, message, extra = {}) { super(message); this.status = status; this.extra = extra; }
-}
-
 const DAY = 86_400_000;
 const STALE_DAYS = 90;
 const DELETE_PHRASE = 'yes, delete my repo';
 const WRITE_WORDS = /\b(CREATE|MERGE|DELETE|DETACH|SET|REMOVE|DROP|LOAD\s+CSV|FOREACH|CALL)\b/i;
 const tenant = (ctx, project) => ({ user_id: ctx.tenant.user_id, repo_name: project });
-const pkey = (ctx, project) => `${ctx.tenant.user_id}/${project}`;
 
 // Audits a claimTask result. Renewals are routine heartbeats and are not audited.
 const auditClaim = (ctx, project, claim) => {
@@ -50,10 +45,6 @@ const project = z.string().min(1).describe('Project (repo) name');
 const guard = (fn) => async (ctx, a) => {
   try { return await fn(ctx, a); } catch (e) { if (e instanceof GuardError) throw new HttpError(e.status, e.message, e.extra); throw e; }
 };
-
-// Per-project metadata kept in the synaptree store, never in the user's repo.
-const meta = (ctx, p) => ctx.store.get('projects', {})[pkey(ctx, p)] ?? {};
-const setMeta = (ctx, p, patch) => ctx.store.update('projects', (all) => { all[pkey(ctx, p)] = { ...(all[pkey(ctx, p)] ?? {}), ...patch }; return all; });
 
 async function utilDirExists(root) {
   const dirs = await Promise.all(['utils', 'lib'].map(async (name) => {
@@ -94,10 +85,6 @@ async function readLines(root, rel, from, to) {
   const text = await fs.readFile(safeJoin(root, rel), 'utf8');
   return text.split(/\r?\n/).slice(Math.max(0, from - 1), to).join('\n');
 }
-
-// Git is optional (absent in some images, repo may not be a checkout): every caller must handle null and fall back.
-// autocrlf=input: CRLF checkouts on bind mounts (Windows) must not read as modified in a Linux container.
-const headSha = async (root) => (await git(root, ['rev-parse', 'HEAD']))?.trim() || null;
 
 async function completeProject(ctx, projectName, root, base, reason) {
   const current = getState(ctx, projectName);
@@ -194,15 +181,11 @@ export function buildTools() {
     { project, root_path: z.string().optional(), force: z.boolean().optional() },
     async (ctx, a) => {
       const root = a.root_path ? path.resolve(a.root_path) : rootOf(ctx, a.project);
-      const st = await fs.stat(root).catch(() => null);
-      if (!st?.isDirectory()) throw new HttpError(400, `root_path is not a directory: ${root}`);
-      const t = tenant(ctx, a.project);
-      const stats = await indexRepository(ctx.db, t, a.project, root, { force: a.force, grammarsDir: ctx.cfg.grammarsDir, embed: makeEmbedder(ctx.cfg, ctx.db), ignore: [...DEFAULT_IGNORE_DIRS, ...(ctx.cfg.ignore ?? [])] });
+      const stats = await refreshIndex(ctx, a.project, { root, force: a.force });
       if (summarizeEnabled(ctx.cfg)) {
         stats.summaries = await summarizeMissing(ctx, a.project, { limit: ctx.cfg.summarizeOnIndex.limit }).catch((e) => ({ error: e.message }));
       }
-      setMeta(ctx, a.project, { root, last_sync: Date.now(), index_sha: await headSha(root) });
-      ctx.store.audit({ event: 'index', user: t.user_id, project: a.project, ...stats, errors: undefined });
+      ctx.store.audit({ event: 'index', user: ctx.tenant.user_id, project: a.project, ...stats, errors: undefined });
       return stats;
     });
 
@@ -851,4 +834,4 @@ export function buildTools() {
   return T;
 }
 
-export { listProjectRows, staleInfo, meta, setMeta, DELETE_PHRASE };
+export { listProjectRows, staleInfo, HttpError, meta, setMeta, DELETE_PHRASE };

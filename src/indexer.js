@@ -14,7 +14,7 @@ export const sha256 = (s) => crypto.createHash('sha256').update(s).digest('hex')
 // Read-only walk: never writes into the repo being indexed. Skips gitignored entries (nested repositories use their
 // own rules) and configured ignores: a bare directory name (matched anywhere) or a root-relative path such as
 // ".claude/worktrees". Directories holding a `.git` *file* (linked worktrees, submodules) are skipped.
-export async function* walk(root, ignore = DEFAULT_IGNORE_DIRS) {
+export async function* walk(root, ignore = DEFAULT_IGNORE_DIRS, onError) {
   root = path.resolve(root);
   const ignored = await ignoredPaths(root);
   const names = new Set(ignore.filter((i) => !i.includes('/')));
@@ -23,7 +23,10 @@ export async function* walk(root, ignore = DEFAULT_IGNORE_DIRS) {
   while (stack.length) {
     const dir = stack.pop();
     let ents;
-    try { ents = await fs.readdir(dir, { withFileTypes: true }); } catch { continue; }
+    try { ents = await fs.readdir(dir, { withFileTypes: true }); } catch (err) {
+      onError?.(path.relative(root, dir).split(path.sep).join('/') || '.', err);
+      continue;
+    }
     if (dir !== root && ents.some((e) => e.name === '.git' && e.isFile())) continue;
     for (const e of ents) {
       const full = path.join(dir, e.name);
@@ -95,16 +98,29 @@ export async function indexFiles(db, t, project, files, { force = false, grammar
 
 export async function indexRepository(db, t, project, root, opts = {}) {
   const files = [];
-  for await (const full of walk(root, opts.ignore)) {
-    const st = await fs.stat(full);
-    if (st.size > MAX_BYTES) continue;
-    files.push({ rel: path.relative(root, full).split(path.sep).join('/'), source: await fs.readFile(full, 'utf8') });
+  let listed = 0, readErrors = 0, firstError;
+  const onError = (rel, err) => {
+    readErrors++;
+    firstError ??= `${rel}: ${err.message}`;
+  };
+  for await (const full of walk(root, opts.ignore, onError)) {
+    listed++;
+    const rel = path.relative(root, full).split(path.sep).join('/');
+    try {
+      if ((await fs.stat(full)).size > MAX_BYTES) continue;
+      files.push({ rel, source: await fs.readFile(full, 'utf8') });
+    } catch (err) { onError(rel, err); }
   }
   const stats = await indexFiles(db, t, project, files, opts);
+  const known = await db.fileHashes(t);
+  if (readErrors || (!listed && known.size)) {
+    const reason = readErrors ? `${readErrors} read error${readErrors === 1 ? '' : 's'} (${firstError})` : `no files found, but the index has ${known.size}`;
+    return { ...stats, removed: 0, files: files.length, not_removed: `nothing deleted: ${reason}`.slice(0, 200) };
+  }
   // Files that disappeared since the last run are purged.
   const present = new Set(files.map((f) => f.rel));
   let removed = 0;
-  for (const p of (await db.fileHashes(t)).keys()) if (!present.has(p)) { await db.deleteFile(t, p); removed++; }
+  for (const p of known.keys()) if (!present.has(p)) { await db.deleteFile(t, p); removed++; }
   // Folder nodes have no file_path, so drop the ones no surviving file lives under.
   if (typeof db.pruneFolders === 'function') {
     const keep = new Set([project]);
