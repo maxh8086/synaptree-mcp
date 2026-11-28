@@ -13,9 +13,17 @@ function parseAuth(raw) {
   return { username: raw.slice(0, i), password: raw.slice(i + 1) };
 }
 
+// MCP tool list: all (default) or core. Any other value stops startup.
+function parseToolProfile(raw) {
+  if (!raw) return 'all';
+  if (raw === 'core' || raw === 'all') return raw;
+  throw new Error(`SYNAPTREE_TOOLS must be core or all, got "${raw}"`);
+}
+
 export function loadConfig(env = process.env) {
   const auth = parseAuth(env.NEO4J_AUTH);
   return {
+    tools: parseToolProfile(env.SYNAPTREE_TOOLS),
     db: {
       uri: env.NEO4J_URI || 'bolt://127.0.0.1:17687',
       username: env.NEO4J_USERNAME || auth?.username || 'neo4j',

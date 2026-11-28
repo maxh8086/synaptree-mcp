@@ -31,6 +31,7 @@ services:
       NEO4J_AUTH: ${NEO4J_AUTH}
       SYNAPTREE_USER_ID: ${SYNAPTREE_USER_ID:-default}
       SYNAPTREE_TOKEN: ${SYNAPTREE_TOKEN:-}
+      SYNAPTREE_TOOLS: ${SYNAPTREE_TOOLS:-all}
       HOST: 0.0.0.0
       SYNAPTREE_WORKSPACE_ROOT: /workspace
       SYNAPTREE_DATA_DIR: /app/data

@@ -4,6 +4,7 @@
 
 ### Added
 
+- `SYNAPTREE_TOOLS=core|all` (default `all`) limits the MCP tool list to the finding and checking tools. Any other value stops startup. MCP calls now reject unknown arguments; the HTTP API is unchanged.
 - `locate` returns a symbol's code and direct callers in one lookup.
 - `check_changes` lists findings for the changes since a base: completion gate reasons and findings, removed symbols still referenced, and callers of changed symbols. Read-only.
 - Repository guardrails: path validation, pinned repository manifests, a Claude Code hook, and an audited completion gate with Semgrep 1.187.0 and duplicate-body checks.

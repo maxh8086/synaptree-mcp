@@ -1,3 +1,4 @@
+import { z } from 'zod';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { buildTools } from './tools.js';
 import { track } from './savings.js';
@@ -30,10 +31,16 @@ export async function callTool(ctx, name, args) {
   }
 }
 
+// Tools an MCP session gets when SYNAPTREE_TOOLS=core: finding and checking only.
+export const CORE_TOOLS = new Set(['locate', 'check_changes', 'search_graph', 'search_code', 'trace_path', 'get_architecture', 'index_repository', 'validate_path', 'get_repo_contracts']);
+
 export function createMcpServer(ctx) {
   const server = new McpServer({ name: 'synaptree-mcp', version: '0.1.0' });
+  const core = ctx.cfg?.tools === 'core';
   for (const t of TOOLS) {
-    server.registerTool(t.name, { description: t.description, inputSchema: t.schema.shape }, (args) => callTool(ctx, t.name, args));
+    if (core && !CORE_TOOLS.has(t.name)) continue;
+    // Strict at MCP registration: unknown arguments are rejected. The HTTP API (runTool) stays lenient.
+    server.registerTool(t.name, { description: t.description, inputSchema: z.strictObject(t.schema.shape) }, (args) => callTool(ctx, t.name, args));
   }
   return server;
 }

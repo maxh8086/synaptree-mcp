@@ -306,10 +306,10 @@ export function buildTools() {
       return { results: rows, offset: off, limit: lim, has_more: rows.length === lim };
     }, C.renderSearchGraph);
 
-  add('locate', 'Find a symbol, its code and its direct callers in one lookup.',
+  add('locate', 'Use first: find a symbol, its code and its direct callers in one lookup.',
     { project, symbol: z.string().min(1), include_tests: z.boolean().default(false) }, locate, C.renderLocate);
 
-  add('check_changes', 'Findings for the changes since a base (default: stored baseline, else HEAD): completion gate reasons and findings, removed symbols still referenced, and callers of changed symbols. Read-only.',
+  add('check_changes', 'Use after editing. Findings for the changes since a base (default: stored baseline, else HEAD): completion gate reasons and findings, removed symbols still referenced, and callers of changed symbols. Read-only.',
     { project, base: z.string().min(1).optional(), max_findings: z.number().int().min(1).max(100).default(20) }, checkChanges, C.renderChangeCheck);
 
   add('search_code', 'Regex/literal search over the indexed repository files on disk (read-only).',
