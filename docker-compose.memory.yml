@@ -1,0 +1,13 @@
+# Optional: lets synaptree_record_decision write notes for one project under the read-only workspace.
+# 1. Create <WORKSPACE_DIR>/<project>/.synaptree/memory on the host (writable by uid 1000 on Linux).
+# 2. Set SYNAPTREE_MEMORY_PROJECT to the project folder relative to WORKSPACE_DIR
+#    (leave unset when WORKSPACE_DIR is the project itself).
+# 3. docker compose -f docker-compose.yml -f docker-compose.memory.yml up -d
+services:
+  synaptree:
+    volumes:
+      - type: bind
+        source: ${WORKSPACE_DIR:-.}/${SYNAPTREE_MEMORY_PROJECT:-.}/.synaptree/memory
+        target: /workspace/${SYNAPTREE_MEMORY_PROJECT:-.}/.synaptree/memory
+        bind:
+          create_host_path: false

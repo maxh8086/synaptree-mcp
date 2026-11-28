@@ -416,7 +416,14 @@ npm run graph:ingest -- <path> <name>  # optional: map a folder from the command
 
 Limits: call linking is static and heuristic, so dynamic calls are missed. Files over 1 MB are skipped by the watchers.
 
-Docker: `docker-compose.yml` mounts the workspace read-only, so `synaptree_record_decision` cannot write there, and local embeddings are not yet verified inside the image.
+Docker: the image is Debian-based (`linux/amd64`), and the model is cached in the data volume. `docker-compose.yml` mounts the workspace read-only. To let `synaptree_record_decision` write notes for one project, add the memory override:
+
+```bash
+mkdir -p <WORKSPACE_DIR>/<project>/.synaptree/memory
+SYNAPTREE_MEMORY_PROJECT=<project> docker compose -f docker-compose.yml -f docker-compose.memory.yml up -d
+```
+
+Map the project first with `synaptree_map_codebase` on `/workspace/<project>`, using the same project name. Leave `SYNAPTREE_MEMORY_PROJECT` unset when `WORKSPACE_DIR` is the project itself. On Linux the folder must be writable by uid 1000.
 
 ## Guardrails: decisions, doc links, phase gate, ledger
 
