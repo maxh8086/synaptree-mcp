@@ -13,15 +13,25 @@ ENV NODE_ENV=production
 # CPU only: do not download the CUDA execution provider.
 ENV ONNXRUNTIME_NODE_INSTALL=skip
 ENV HOST=0.0.0.0
+ENV HOME=/home/node
 WORKDIR /app
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends ca-certificates git python3 python3-venv unixodbc \
+  && python3 -m venv /opt/semgrep \
+  && /opt/semgrep/bin/pip install --no-cache-dir semgrep==1.187.0 \
+  && rm -rf /var/lib/apt/lists/*
 COPY package*.json ./
 # postinstall runs scripts/setup-egm-bridge.js, so the script must exist before npm ci.
 COPY scripts/setup-egm-bridge.js ./scripts/
-RUN apt-get update   && apt-get install -y --no-install-recommends ca-certificates git unixodbc   && rm -rf /var/lib/apt/lists/*   && npm ci --omit=dev   && rm -rf node_modules/onnxruntime-node/bin/napi-v6/darwin node_modules/onnxruntime-node/bin/napi-v6/win32   && npm cache clean --force
+RUN npm ci --omit=dev \
+  && rm -rf node_modules/onnxruntime-node/bin/napi-v6/darwin node_modules/onnxruntime-node/bin/napi-v6/win32 \
+  && npm cache clean --force
+ENV SYNAPTREE_SEMGREP_CMD=/opt/semgrep/bin/semgrep
 COPY src/ ./src/
 COPY client/ ./client/
+COPY rules/ ./rules/
 COPY --from=ui /app/src/ui/dist ./src/ui/dist
-RUN mkdir -p /app/data && chown node:node /app/data
+RUN mkdir -p /app/data /home/node && chown -R node:node /app/data /home/node
 VOLUME /app/data
 EXPOSE 8787
 USER node
