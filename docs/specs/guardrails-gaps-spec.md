@@ -364,7 +364,7 @@ Must not change: the `guard` wrapper contract, the `HttpError` and `GuardError` 
 
 ## 9. Anti-sprawl, pinned manifests, and the Semgrep gate
 
-Status: APPROVED v2 (2026-11-28), revised after one EGM review (six lenses and a synthesizer; 5 blocker, 13 major, 1 nit findings applied). Amended at approval: manifests are stored in Neo4j instead of `store.json` (9.0, 9.4, 9.5); that amendment is not reviewed. Sections 0 to 8 stay approved and unchanged except where 9.7 says otherwise.
+Status: APPROVED v2 (2026-11-28), revised after one EGM review (six lenses and a synthesizer; 5 blocker, 13 major, 1 nit findings applied). Implementation status (2026-11-28): P1-P5 implemented; image check pending. Amended at approval: manifests are stored in Neo4j instead of `store.json` (9.0, 9.4, 9.5); that amendment is not reviewed. The duplicate-body check is amended to run in Node; this amendment is not reviewed. Sections 0 to 8 stay approved and unchanged except where 9.7 says otherwise.
 
 ### 9.0 Decisions and departures from the brief
 
@@ -478,7 +478,7 @@ There is no separate scan tool and no cached result. Git, Semgrep and the `manif
 
 `$SYNAPTREE_SEMGREP_CMD scan --config <server rules> --json --metrics=off --disable-version-check --disable-nosem -- <files>`
 
-`SYNAPTREE_SEMGREP_CMD` (default `semgrep`) is an executable path. `SYNAPTREE_SCAN_TIMEOUT_MS` (default 45000) covers all batches. Exit 0 or 1 with parsable `results`, `errors` and `paths.scanned` is accepted. `blocking` counts results of severity `ERROR` anywhere in a target file. Findings are `{ rule, path, line, severity, message }`. The task that adds the rules verifies these flags, and how default ignore files treat listed targets, on the pinned version.
+`SYNAPTREE_SEMGREP_CMD` (default `semgrep`) is an executable path. `SYNAPTREE_SCAN_TIMEOUT_MS` (default 45000) covers all batches. Exit 0 or 1 with parsable `results`, `errors` and `paths.scanned` is accepted. When targets exist, the Node duplicate-body check runs on those same targets and its findings are merged with Semgrep findings. With no targets, neither check runs. `blocking` counts all findings of severity `ERROR` in the merged set. Findings are `{ rule, path, line, severity, message }`. The task that adds the rules verifies these flags, and how default ignore files treat listed targets, on the pinned version.
 
 **Static path check.** The static rules of 9.1 (not the lookup rule) run on files added since the base, including untracked ones.
 
@@ -504,12 +504,12 @@ There is no separate scan tool and no cached result. Git, Semgrep and the `manif
 
 | Rule | Severity | Flags | Excludes |
 |---|---|---|---|
-| duplicate function body (JS/TS, Python) | ERROR | Identical bodies under different names **in one file**. Semgrep cannot compare across files | none |
+| duplicate function body (JS/TS, Python; checked in Node) | ERROR | Identical parameter lists, async/generator markers and body tokens under different names **in one file** | none |
 | direct env access | ERROR | `process.env`, `os.environ`, `os.getenv` | `src/config.js`, `src/config/**` |
 | standalone HTTP client | ERROR | `axios.create`, `httpx.AsyncClient`, `requests.Session` | `src/lib/http-client.*` |
 | URL literal | WARNING | Hardcoded `http://` or `https://` string | `src/config.js`, `src/config/**`, `tests/**` |
 
-The duplicate-body rule is spiked first. If Semgrep cannot express it reliably, work stops and the user decides.
+The duplicate-body check uses the server's bundled tree-sitter parsers because Semgrep cannot reliably compare function bodies that use parameters or locals. Comments, whitespace and layout are ignored; names and string contents are significant.
 
 ### 9.7 Changes to earlier sections
 
@@ -536,7 +536,7 @@ Each task is merged only with `npm test` passing, within its tool-call limit, an
 |---|---|---|---|---|---|
 | P1 Validator, ledger records, manifests, three tools | `src/path-validator.js`, `src/manifests.js` (new), `src/guardrails.js`, `src/tools.js`, `src/db.js`, `src/constants.js` | `tests/unit/path-validator.test.js`, `tests/unit/manifests.test.js` | none | no | 45 |
 | P2 CLI `guard` and hook | `src/cli.js`, `scripts/guard-hook.mjs`, `hooks/hooks.json` (new) | `tests/unit/guard-hook.test.js` | P1 | no | 40 |
-| P3 Ruleset | `rules/synaptree-dry-hygiene.yaml`, `tests/fixtures/semgrep/` | `tests/unit/semgrep-rules.test.js`, skipped without Semgrep | none | Install Semgrep | 30 |
+| P3 Ruleset | `rules/synaptree-dry-hygiene.yaml`, `src/duplicates.js`, `tests/fixtures/semgrep/` | `tests/unit/semgrep-rules.test.js`, `tests/unit/duplicates.test.js`, skipped without Semgrep | none | Install Semgrep | 30 |
 | P4 Gate | `src/scan-gate.js`, `src/git.js` (new), `src/guardrails.js`, `src/tools.js` | `tests/unit/scan-gate.test.js`; fake `ctx.gate` in `finish-project.test.js`; run `guardrails.test.js` and edit only if it fails | P1, P3 | no | 45 |
 | P5 Image and docs | `Dockerfile`, `README.md`, `CHANGELOG.md`, this file | full `npm test`, image check | all | Pull and build images | 25 |
 

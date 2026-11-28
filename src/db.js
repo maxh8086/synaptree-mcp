@@ -1,5 +1,5 @@
 import neo4j from 'neo4j-driver';
-import { ROOT_LABEL, INDEX_NAMES, EMBEDDING_DIMS, NODE_LABELS, assertLabel, assertEdge } from './constants.js';
+import { ROOT_LABEL, INDEX_NAMES, EMBEDDING_DIMS, NODE_LABELS, MANIFEST_LABEL, assertLabel, assertEdge } from './constants.js';
 import { AST_LABEL, SEMANTIC_LABEL } from './constants.js';
 import { initGraphRagSchema } from './graphrag-schema.js';
 
@@ -24,6 +24,7 @@ export class Db {
 
   async init() {
     const w = (q) => this.run(q, {}, { write: true });
+    await w(`CREATE CONSTRAINT manifest_key IF NOT EXISTS FOR (n:${MANIFEST_LABEL}) REQUIRE (n.user_id, n.repo_name, n.id) IS UNIQUE`);
     await w(`CREATE CONSTRAINT ${INDEX_NAMES.constraint ?? 'unique_code_entity'} IF NOT EXISTS FOR (n:${ROOT_LABEL}) REQUIRE (n.user_id, n.repo_name, n.qualified_name) IS UNIQUE`);
     await w(`CREATE INDEX code_file_idx IF NOT EXISTS FOR (n:${ROOT_LABEL}) ON (n.user_id, n.repo_name, n.file_path)`);
     await w(`CREATE INDEX code_name_idx IF NOT EXISTS FOR (n:${ROOT_LABEL}) ON (n.user_id, n.repo_name, n.name)`);
@@ -147,6 +148,39 @@ export class Db {
   async writeEdges(t, edges) {
     const s = this.driver.session({ database: this.database });
     try { await s.executeWrite((tx) => this._writeEdges(tx, t, edges)); } finally { await s.close(); }
+  }
+
+  async seedManifests(t, rows) {
+    return this.run(
+      `UNWIND $rows AS row
+       MERGE (m:${MANIFEST_LABEL} {user_id:$u, repo_name:$r, id:row.id})
+       ON CREATE SET m.content=row.content, m.version=1, m.updated=row.updated
+       RETURN m.id AS id, m.content AS content, m.version AS version, m.updated AS updated`,
+      { u: t.user_id, r: t.repo_name, rows }, { write: true });
+  }
+
+  async readManifests(t) {
+    return this.run(
+      `MATCH (m:${MANIFEST_LABEL} {user_id:$u, repo_name:$r})
+       RETURN m.id AS id, m.content AS content, m.version AS version, m.updated AS updated`,
+      { u: t.user_id, r: t.repo_name });
+  }
+
+  async updateManifest(t, { id, expectedVersion, content, updated }) {
+    return this.run(
+      `MATCH (m:${MANIFEST_LABEL} {user_id:$u, repo_name:$r, id:$id})
+       SET m.lock = true
+       WITH m, m.version = $expectedVersion AS matches
+       FOREACH (_ IN CASE WHEN matches THEN [1] ELSE [] END |
+         SET m.content=$content, m.version=m.version + 1, m.updated=$updated)
+       RETURN matches AS matched, m.version AS version, m.updated AS updated`,
+      { u: t.user_id, r: t.repo_name, id, expectedVersion, content, updated }, { write: true });
+  }
+
+  async deleteManifests(t) {
+    return this.run(
+      `MATCH (m:${MANIFEST_LABEL} {user_id:$u, repo_name:$r}) DETACH DELETE m`,
+      { u: t.user_id, r: t.repo_name }, { write: true });
   }
 
   async deleteFile(t, file) {

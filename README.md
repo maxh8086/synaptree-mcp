@@ -428,6 +428,30 @@ SYNAPTREE_MEMORY_PROJECT=<project> docker compose -f docker-compose.yml -f docke
 
 Map the project first with `synaptree_map_codebase` on `/workspace/<project>`, using the same project name. Leave `SYNAPTREE_MEMORY_PROJECT` unset when `WORKSPACE_DIR` is the project itself. On Linux the folder must be writable by uid 1000.
 
+## Guarded paths and completion scan
+
+Three tools support repository hygiene: `validate_path` checks a root-relative create or modify and records in-root decisions; `get_repo_contracts` returns three pinned manifests; `upsert_manifest` updates the two writable manifests with an `expected_version` check. `manifest/directory-contract` is computed from the validator and read-only. `manifest/shared-primitives` and `manifest/doc-index` live in Neo4j, are seeded when missing, and are versioned. A doc-index entry is required for each newly added Markdown file under `doc/` or `docs/`, and each newly added indexed script under `scripts/`.
+
+For creates, path validation rejects paths outside the repository, stray Markdown (except approved root files and `.claude/`), ad hoc scripts, parallel `helpers`/`common`/`misc` folders when `src/utils/` or `src/lib/` exists, and files in lookup locations until `get_repo_contracts` has been read. Existing-file modifications only need to stay inside the repository. The guard does not intercept shell writes.
+
+The Synaptree Claude Code plugin hook checks new `Write` and `Edit` targets and records successful contract lookups after `search_graph`, `search_code` or `get_repo_contracts`. It blocks static path violations and uses the store check for lookup locations. A refusal is returned to Claude Code; path decisions and lookup records are audited by the server. If the store cannot be reached, static rules still apply, lookup-location creates are blocked with `store_unreachable`, and other creates pass without a ledger record. Disable the Synaptree plugin in Claude Code to disable its hook; this also disables the plugin's MCP server.
+
+The hook uses `SYNAPTREE_GUARD_TRANSPORT=docker` by default; set it to `local` to run `node src/cli.js guard` from the Synaptree checkout, which requires that local install to be available. There is no automatic fallback between transports. In Docker mode, `SYNAPTREE_COMPOSE_FILE` can specify the Compose file; by default the hook uses `docker-compose.yml` at the Synaptree checkout root.
+
+`finish_project` and `set_phase` to `complete` run the completion gate from `implementation`. Entering implementation records the Git `HEAD` as the baseline if none is set. A successful finish updates it to the scanned `HEAD`. To replace a missing or invalid baseline, `finish_project` accepts `base` and `reason`; the base must be a strict ancestor of `HEAD`. The gate snapshots changed files and the pinned rules, scans added or modified code files, checks added paths and required doc-index entries, then snapshots again to detect changes during scanning. Semgrep findings with severity `ERROR` block completion; warnings do not. The scan and baseline are recorded, and every failure is returned together in `finish_blocked` and audited. Possible reasons are `wrong_phase`, `empty_ledger`, `incomplete`, `docs_not_done`, `gate_blocked`, `workspace_unavailable`, `baseline_invalid`, `scan_unavailable`, `scan_incomplete`, `scan_stale`, `scan_findings`, `path_violation`, `manifest_outdated` and `manifest_unavailable`.
+
+`SYNAPTREE_SEMGREP_CMD` selects the Semgrep executable (default `semgrep`). `SYNAPTREE_SCAN_TIMEOUT_MS` sets the total timeout across batches (default `45000`). Scans use the server's `rules/` directory and also run the Node duplicate-body check. No Semgrep invocation is made when there are no targets.
+
+For local scans, install the pinned Semgrep version in a Python virtual environment:
+
+```bash
+python3 -m venv .venv-semgrep
+.venv-semgrep/bin/pip install semgrep==1.187.0
+SYNAPTREE_SEMGREP_CMD="$PWD/.venv-semgrep/bin/semgrep" node --test tests/unit/semgrep-rules.test.js
+```
+
+On Windows, use `.venv-semgrep\\Scripts\\pip.exe` and `.venv-semgrep\\Scripts\\semgrep.exe` in place of the Unix paths.
+
 ## Guardrails: decisions, doc links, phase gate, ledger
 
 Four advisory guardrails for agents using synaptree. State is stored per project in synaptree's own

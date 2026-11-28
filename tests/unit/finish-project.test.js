@@ -3,19 +3,44 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
+import { execFile } from 'node:child_process';
 import { runTool } from '../../src/mcp.js';
 import { Store } from '../../src/store.js';
 import { Llm } from '../../src/llm.js';
 import { getState, hudLine } from '../../src/guardrails.js';
 
-function makeCtx() {
+const exec = promisify(execFile);
+function makeCtx(root = process.cwd()) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-'));
   const db = {
     async run() { return []; },
+    async readManifests() { return [{ id:'manifest/doc-index', content:'{"entries":[]}', version:1, updated:1 }]; },
     async purgeProject() { return 0; },
   };
   const store = new Store(dir);
-  return { ctx: { db, store, llm: new Llm(store), cfg: {}, tenant: { user_id: 'u1' } }, dir };
+  store.update('projects', (all) => { all['u1/p'] = { root }; return all; });
+  const gate = {
+    async snapshot(_root, base) { return { base, head:'test-head', files:[], rules_sha:'rules' }; },
+    async scan() { return { findings:[], scanned:[] }; },
+  };
+  return { ctx: { db, store, llm: new Llm(store), cfg: {}, tenant: { user_id: 'u1' }, gate }, dir };
+}
+
+async function gitRepo(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'finish-git-'));
+  t.after(() => fs.rmSync(root, { recursive:true, force:true }));
+  await exec('git', ['init', '-q', root]);
+  await exec('git', ['-C', root, 'config', 'user.email', 'test@example.invalid']);
+  await exec('git', ['-C', root, 'config', 'user.name', 'Test']);
+  fs.writeFileSync(path.join(root, 'base.txt'), 'base');
+  await exec('git', ['-C', root, 'add', '.']);
+  await exec('git', ['-C', root, '-c', 'commit.gpgsign=false', 'commit', '-qm', 'base']);
+  const { stdout } = await exec('git', ['-C', root, 'rev-parse', 'HEAD']);
+  fs.writeFileSync(path.join(root, 'head.txt'), 'head');
+  await exec('git', ['-C', root, 'add', '.']);
+  await exec('git', ['-C', root, '-c', 'commit.gpgsign=false', 'commit', '-qm', 'head']);
+  return { root, base:stdout.trim() };
 }
 
 const P = 'p';
@@ -270,4 +295,123 @@ test('HUD in complete phase shows the phase and the full ledger bar', async () =
     hudLine(getState(ctx, P)),
     '[SYNAPTREE HUD] phase=complete | pending=0 | needs_review=0 | ledger 3/3 ##########',
   );
+});
+
+test('refused finish records the scan before returning finish_blocked', async () => {
+  const { ctx } = makeCtx(); await seedHappy(ctx); await completeEverything(ctx);
+  ctx.gate.snapshot=async (_r,b) => ({ base:b, head:'test-head', files:[{path:'a.js',status:'M',sha256:'hash'}], rules_sha:'rules' });
+  ctx.gate.scan = async () => ({ findings:[{ rule:'r', path:'a.js', line:1, severity:'ERROR', message:'duplicate' }, { rule:'duplicate', path:'a.js', line:2, severity:'ERROR', message:'same body' }], scanned:[] });
+  const e = await failOf(call(ctx, 'finish_project'));
+  assert.ok(codesOf(e).includes('scan_findings'));
+  assert.equal(getState(ctx, P).scan.blocking, 2);
+  assert.equal(getState(ctx, P).scan.findings.length, 2);
+});
+
+test('scan stale, incomplete output and unavailable scanner each block', async (t) => {
+  for (const [label, setup, code] of [
+    ['stale', (ctx) => { let n=0; ctx.gate.snapshot=async (_r,b) => ({ base:b, head:String(n++), files:[{path:'x.js',status:'M',sha256:'hash'}], rules_sha:'rules' }); ctx.gate.scan=async () => ({findings:[],scanned:['x.js']}); }, 'scan_stale'],
+    ['incomplete', (ctx) => { ctx.gate.snapshot=async (_r,b) => ({base:b,head:'test-head',files:[{path:'x.js',status:'M',sha256:'hash'}],rules_sha:'rules'}); ctx.gate.scan=async () => { throw Object.assign(new Error('missing target'), { incomplete:true, paths:['x.js'] }); }; }, 'scan_incomplete'],
+    ['unavailable', (ctx) => { ctx.gate.snapshot=async (_r,b) => ({base:b,head:'test-head',files:[{path:'x.js',status:'M',sha256:'hash'}],rules_sha:'rules'}); ctx.gate.scan=async () => { throw new Error('timed out or unparsable'); }; }, 'scan_unavailable'],
+  ]) {
+    const { ctx } = makeCtx();
+    await seedHappy(ctx); await completeEverything(ctx); setup(ctx);
+    const e = await failOf(call(ctx, 'finish_project'));
+    assert.ok(codesOf(e).includes(code), label);
+    assert.ok(getState(ctx, P).scan, `${label} persists scan state`);
+    if (label === 'stale') assert.deepEqual(e.extra.reasons.find((r) => r.code === code).paths, []);
+  }
+});
+
+test('ignored explicit targets still reach the scanner and duplicate ERROR results block', async () => {
+  const { ctx } = makeCtx(); await seedHappy(ctx); await completeEverything(ctx);
+  let targets;
+  ctx.gate.snapshot=async (_r,b) => ({ base:b, head:'test-head', files:[{path:'ignored.js',status:'A',sha256:'hash'}], rules_sha:'rules' });
+  ctx.gate.scan=async (_r,files) => { targets=files; return { findings:[{rule:'semgrep',path:'ignored.js',line:1,severity:'ERROR',message:'x'},{rule:'node-duplicate',path:'ignored.js',line:2,severity:'ERROR',message:'y'}], scanned:['ignored.js'] }; };
+  const e=await failOf(call(ctx,'finish_project'));
+  assert.deepEqual(targets.map((f) => f.path),['ignored.js']);
+  assert.ok(codesOf(e).includes('scan_findings'));
+  assert.equal(getState(ctx,P).scan.blocking,2);
+});
+
+test('path violations and doc-index problems block completion', async () => {
+  const { ctx } = makeCtx(); await seedHappy(ctx); await completeEverything(ctx);
+  ctx.gate.snapshot=async (_r,b) => ({ base:b, head:'test-head', files:[{path:'new.md',status:'A',sha256:'hash'},{path:'docs/new.md',status:'A',sha256:'hash'}], rules_sha:'rules' });
+  ctx.gate.scan=async () => ({ findings:[], scanned:[] });
+  const e=await failOf(call(ctx,'finish_project'));
+  assert.ok(codesOf(e).includes('path_violation'));
+  assert.ok(codesOf(e).includes('manifest_outdated'));
+  ctx.db.readManifests=async () => { throw new Error('offline'); };
+  const unavailable=await failOf(call(ctx,'finish_project'));
+  assert.ok(codesOf(unavailable).includes('manifest_unavailable'));
+});
+
+test('successful finish stores scanned HEAD and both completion tools share the gate', async () => {
+  for (const tool of ['finish_project', 'set_phase']) {
+    const { ctx } = makeCtx(); await seedHappy(ctx); await completeEverything(ctx);
+    ctx.gate.snapshot = async (_root, base) => ({ base, head:'scanned-head', files:[], rules_sha:'rules' });
+    const out = await call(ctx, tool, tool === 'set_phase' ? { phase:'complete' } : {});
+    assert.equal(out.phase, 'complete');
+    assert.equal(getState(ctx, P).baseline, 'scanned-head');
+    assert.equal(getState(ctx, P).scan.head, 'scanned-head');
+  }
+});
+
+test('base without reason is rejected before any write or audit', async () => {
+  const { ctx, dir } = makeCtx(); await seedHappy(ctx); await completeEverything(ctx);
+  const before = getState(ctx, P);
+  const baselineEvents = auditEvents(dir).filter((ev) => ev.event.startsWith('baseline_')).length;
+  const e = await failOf(call(ctx, 'finish_project', { base:'arbitrary' }));
+  assert.equal(e.status, 400);
+  assert.equal(e.extra.code, 'invalid_base');
+  assert.deepEqual(getState(ctx, P), before);
+  assert.equal(auditEvents(dir).filter((ev) => ev.event.startsWith('baseline_')).length, baselineEvents);
+});
+
+test('finish with base refuses wrong phases before writing or auditing baseline', async () => {
+  for (const phase of ['planning', 'complete']) {
+    const { ctx, dir } = makeCtx();
+    await seedHappy(ctx);
+    await completeEverything(ctx);
+    ctx.store.update('guardrails', (all) => { all['u1/p'].phase = phase; all['u1/p'].baseline = undefined; return all; });
+    const before = getState(ctx, P);
+    const baselineEvents = auditEvents(dir).filter((ev) => ev.event.startsWith('baseline_')).length;
+    const e = await failOf(call(ctx, 'finish_project', { base:'arbitrary', reason:LONG }));
+    assert.equal(e.status, 409);
+    assert.ok(codesOf(e).includes('wrong_phase'));
+    assert.deepEqual(getState(ctx, P), before);
+    assert.equal(auditEvents(dir).filter((ev) => ev.event.startsWith('baseline_')).length, baselineEvents);
+  }
+});
+
+test('accepted base is committed and audited before a refused finish', async (t) => {
+  const { root, base } = await gitRepo(t);
+  const { ctx, dir } = makeCtx(root); await seedHappy(ctx);
+  ctx.store.update('guardrails', (all) => { all['u1/p'].baseline = 'invalid-old-baseline'; return all; });
+  ctx.gate.snapshot = async (_root, chosen) => ({ base:chosen, head:'scanned-head', files:[], rules_sha:'rules' });
+  const e = await failOf(call(ctx, 'finish_project', { base, reason:LONG }));
+  assert.ok(codesOf(e).includes('incomplete'));
+  assert.equal(getState(ctx, P).baseline, base);
+  const event = auditEvents(dir).find((ev) => ev.event === 'baseline_reset');
+  assert.equal(event.base, base);
+  assert.equal(event.reason, LONG);
+});
+
+test('baseline change during scanning is stale at the phase mutation', async () => {
+  const { ctx } = makeCtx(); await seedHappy(ctx); await completeEverything(ctx);
+  ctx.gate.snapshot = async (_root, base) => ({ base, head:'same-head', files:[{path:'x.js',status:'M',sha256:'hash'}], rules_sha:'rules' });
+  ctx.gate.scan = async () => {
+    ctx.store.update('guardrails', (all) => { all['u1/p'].baseline = 'changed-baseline'; return all; });
+    return { findings:[], scanned:[] };
+  };
+  const e = await failOf(call(ctx, 'finish_project'));
+  const stale = e.extra.reasons.find((r) => r.code === 'scan_stale');
+  assert.deepEqual(stale.paths, []);
+});
+
+test('completion refuses workspace fallbacks when project has no indexed root', async () => {
+  const { ctx } = makeCtx(); await seedHappy(ctx); await completeEverything(ctx);
+  ctx.store.update('projects', (all) => { delete all['u1/p']; return all; });
+  ctx.cfg.workspaceRoot = process.cwd();
+  const e = await failOf(call(ctx, 'finish_project'));
+  assert.ok(codesOf(e).includes('workspace_unavailable'));
 });
