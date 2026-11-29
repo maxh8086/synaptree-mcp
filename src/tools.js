@@ -143,11 +143,15 @@ async function traceRows(ctx, p, qn, { direction = 'both', depth = 2, edge_types
     `MATCH (s:${ROOT_LABEL} {user_id:$u, repo_name:$r, qualified_name:$q})
      MATCH path = (s)${pat}(m:${ROOT_LABEL} {user_id:$u, repo_name:$r})
      WHERE $tests OR m.file_path IS NULL OR NOT (m.file_path =~ $testPath)
-     WITH m, min(length(path)) AS hops
-     RETURN m.qualified_name AS qualified_name, m.name AS name, labels(m) AS labels, m.file_path AS file_path, m.start_line AS start_line, m.end_line AS end_line, hops
+      WITH m, min(length(path)) AS hops, collect(path) AS paths
+      RETURN m.qualified_name AS qualified_name, m.name AS name, labels(m) AS labels, m.file_path AS file_path, m.start_line AS start_line, m.end_line AS end_line, hops,
+             any(p IN paths WHERE any(e IN relationships(p) WHERE coalesce(e.inferred,false) OR type(e) = 'CALL_REFERENCE')) AS inferred
      ORDER BY hops, name LIMIT 200`,
     { u: ctx.tenant.user_id, r: p, q: qn, tests: !!include_tests, testPath: TEST_PATH });
 }
+
+const readyGraphRead = (ctx, project, work) => ctx.db.withReadyIndex
+  ? ctx.db.withReadyIndex({ user_id: ctx.tenant.user_id, repo_name: project }, work) : work();
 
 async function listProjectRows(ctx) {
   const rows = await ctx.db.run(
@@ -290,20 +294,22 @@ export function buildTools() {
     { project, query: z.string().optional(), label: z.string().optional(), limit: z.number().int().min(1).max(100).optional(), offset: z.number().int().min(0).optional() },
     async (ctx, a) => {
       await refreshIndex(ctx, a.project).catch(() => {});
-      if (a.label && !NODE_LABELS.includes(a.label)) throw new HttpError(400, `unknown label ${a.label}`);
-      const lbl = a.label ? `:${a.label}` : '';
-      const lim = a.limit ?? 25;
-      const off = a.offset ?? 0;
-      const rows = a.query
-        ? await ctx.db.run(
-          `CALL db.index.fulltext.queryNodes('code_fulltext_idx', $q) YIELD node AS n, score
-           WHERE n.user_id=$u AND n.repo_name=$r ${a.label ? `AND n:${a.label}` : ''}
-           RETURN n.qualified_name AS qualified_name, n.name AS name, labels(n) AS labels, n.file_path AS file_path, n.start_line AS start_line, score ORDER BY score DESC SKIP toInteger($off) LIMIT toInteger($lim)`,
-          { q: a.query.replace(/[+\-&|!(){}[\]^"~*?:\\/]/g, ' ').trim() + '*', u: ctx.tenant.user_id, r: a.project, lim, off })
-        : await ctx.db.run(
-          `MATCH (n:${ROOT_LABEL}${lbl} {user_id:$u, repo_name:$r}) RETURN n.qualified_name AS qualified_name, n.name AS name, labels(n) AS labels, n.file_path AS file_path, n.start_line AS start_line ORDER BY n.qualified_name SKIP toInteger($off) LIMIT toInteger($lim)`,
-          { u: ctx.tenant.user_id, r: a.project, lim, off });
-      return { results: rows, offset: off, limit: lim, has_more: rows.length === lim };
+      return readyGraphRead(ctx, a.project, async () => {
+        if (a.label && !NODE_LABELS.includes(a.label)) throw new HttpError(400, `unknown label ${a.label}`);
+        const lbl = a.label ? `:${a.label}` : '';
+        const lim = a.limit ?? 25;
+        const off = a.offset ?? 0;
+        const rows = a.query
+          ? await ctx.db.run(
+            `CALL db.index.fulltext.queryNodes('code_fulltext_idx', $q) YIELD node AS n, score
+             WHERE n.user_id=$u AND n.repo_name=$r ${a.label ? `AND n:${a.label}` : ''}
+             RETURN n.qualified_name AS qualified_name, n.name AS name, labels(n) AS labels, n.file_path AS file_path, n.start_line AS start_line, score ORDER BY score DESC SKIP toInteger($off) LIMIT toInteger($lim)`,
+            { q: a.query.replace(/[+\-&|!(){}[\]^"~*?:\\/]/g, ' ').trim() + '*', u: ctx.tenant.user_id, r: a.project, lim, off })
+          : await ctx.db.run(
+            `MATCH (n:${ROOT_LABEL}${lbl} {user_id:$u, repo_name:$r}) RETURN n.qualified_name AS qualified_name, n.name AS name, labels(n) AS labels, n.file_path AS file_path, n.start_line AS start_line ORDER BY n.qualified_name SKIP toInteger($off) LIMIT toInteger($lim)`,
+            { u: ctx.tenant.user_id, r: a.project, lim, off });
+        return { results: rows, offset: off, limit: lim, has_more: rows.length === lim };
+      });
     }, C.renderSearchGraph);
 
   add('locate', 'Use first: find a symbol, its code and its direct callers in one lookup.',
@@ -319,20 +325,22 @@ export function buildTools() {
   add('get_code_snippet', 'Return the source of a symbol by qualified name (disk first, stored source as fallback; read-only).', { project, qualified_name: z.string() },
     async (ctx, a) => {
       await refreshIndex(ctx, a.project).catch(() => {});
-      const n = await nodeByQn(ctx, a.project, a.qualified_name);
-      if (!n) throw new HttpError(404, 'symbol not found');
-      const root = meta(ctx, a.project).root;
-      const disk = root && n.file_path ? await readLines(root, n.file_path, n.start_line ?? 1, n.end_line ?? (n.start_line ?? 1) + 60).catch(() => null) : null;
-      const stored = n.source ?? '';
-      const code = disk ?? (stored.length >= 8192 ? stored + '\n# stored copy cut at 8192 characters' : stored);
-      return { qualified_name: n.qualified_name, file_path: n.file_path, start_line: n.start_line, end_line: n.end_line, signature: n.signature, code: code.replace(/\r\n/g, '\n') };
+      return readyGraphRead(ctx, a.project, async () => {
+        const n = await nodeByQn(ctx, a.project, a.qualified_name);
+        if (!n) throw new HttpError(404, 'symbol not found');
+        const root = meta(ctx, a.project).root;
+        const disk = root && n.file_path ? await readLines(root, n.file_path, n.start_line ?? 1, n.end_line ?? (n.start_line ?? 1) + 60).catch(() => null) : null;
+        const stored = n.source ?? '';
+        const code = disk ?? (stored.length >= 8192 ? stored + '\n# stored copy cut at 8192 characters' : stored);
+        return { qualified_name: n.qualified_name, file_path: n.file_path, start_line: n.start_line, end_line: n.end_line, signature: n.signature, code: code.replace(/\r\n/g, '\n') };
+      });
     }, C.renderSnippet);
 
   add('trace_path', 'Graph walk from ONE symbol (qualified_name from search_graph). Pick params by question: WHO CALLS X / impact of changing X -> direction:"in", depth 1-3. WHAT DOES X CALL -> direction:"out", depth:1 (true callees; depth 2+ pulls in same-name noise such as .get/.set/.find because receiver calls resolve by name). Default depth is 2, direction both: use only for a quick neighbourhood. Test files are excluded unless include_tests:true. Not for reading code (use get_code_snippet), text/regex matches (use search_code) or counts/filters (use query_graph).',
     { project, qualified_name: z.string(), direction: z.enum(['in', 'out', 'both']).optional(), depth: z.number().int().min(1).max(5).optional(), edge_types: z.array(z.string()).optional(), include_tests: z.boolean().optional() },
     async (ctx, a) => {
       await refreshIndex(ctx, a.project).catch(() => {});
-      return { nodes: await traceRows(ctx, a.project, a.qualified_name, a) };
+      return readyGraphRead(ctx, a.project, async () => ({ nodes: await traceRows(ctx, a.project, a.qualified_name, a) }));
     }, C.renderTrace);
 
   add('query_graph', 'Run a READ-ONLY Cypher query. Must reference $user_id and $repo_name; write clauses are rejected with 403; max 500 rows.',
@@ -340,19 +348,23 @@ export function buildTools() {
     async (ctx, a) => {
       if (WRITE_WORDS.test(a.cypher)) throw new HttpError(403, 'query_graph is read-only: write and CALL clauses are not allowed');
       if (!/\$user_id\b/.test(a.cypher)) throw new HttpError(403, 'query must filter on $user_id (tenant isolation)');
-      const rows = await ctx.db.run(a.cypher, { user_id: ctx.tenant.user_id, repo_name: a.project });
-      const publicRows = rows.slice(0, 500).map(row =>
-        Object.fromEntries(Object.entries(row).map(([column, value]) => [column, publicGraphValue(value)])));
-      return { rows: publicRows, truncated: rows.length > 500 };
+      return readyGraphRead(ctx, a.project, async () => {
+        const rows = await ctx.db.run(a.cypher, { user_id: ctx.tenant.user_id, repo_name: a.project });
+        const publicRows = rows.slice(0, 500).map(row =>
+          Object.fromEntries(Object.entries(row).map(([column, value]) => [column, publicGraphValue(value)])));
+        return { rows: publicRows, truncated: rows.length > 500 };
+      });
     }, C.renderQueryGraph);
 
   add('get_architecture', 'Overview: counts by label and edge type, languages, top folders.', { project },
     async (ctx, a) => {
       const p = { u: ctx.tenant.user_id, r: a.project };
-      const labels = await ctx.db.run(`MATCH (n:${ROOT_LABEL} {user_id:$u, repo_name:$r}) UNWIND labels(n) AS l WITH l WHERE l <> '${ROOT_LABEL}' RETURN l AS label, count(*) AS count ORDER BY count DESC`, p);
-      const edges = await ctx.db.run(`MATCH (a:${ROOT_LABEL} {user_id:$u, repo_name:$r})-[e]->() RETURN type(e) AS type, count(e) AS count ORDER BY count DESC`, p);
-      const langs = await ctx.db.run(`MATCH (f:File {user_id:$u, repo_name:$r}) RETURN f.language AS language, count(*) AS files ORDER BY files DESC`, p);
-      return { labels, edges, languages: langs };
+      return readyGraphRead(ctx, a.project, async () => {
+        const labels = await ctx.db.run(`MATCH (n:${ROOT_LABEL} {user_id:$u, repo_name:$r}) UNWIND labels(n) AS l WITH l WHERE l <> '${ROOT_LABEL}' RETURN l AS label, count(*) AS count ORDER BY count DESC`, p);
+        const edges = await ctx.db.run(`MATCH (a:${ROOT_LABEL} {user_id:$u, repo_name:$r})-[e]->() RETURN type(e) AS type, count(e) AS count ORDER BY count DESC`, p);
+        const langs = await ctx.db.run(`MATCH (f:File {user_id:$u, repo_name:$r}) RETURN f.language AS language, count(*) AS files ORDER BY files DESC`, p);
+        return { labels, edges, languages: langs };
+      });
     });
 
   add('get_graph_schema', 'Node labels and edge types the graph can contain, plus which are populated for this project.', { project: project.optional() },

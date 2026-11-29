@@ -89,3 +89,11 @@ test('outside paths use stored code and omit caller text', async t => {
   const run = fixture({ root, defs: [{ ...def, file_path }], edges: [edge(file_path, 'use', [1])] });
   assert.equal(await run('pick'), '../outside.js:1-2 p.pick\nstored\ncallers 1\n../outside.js:1 use');
 });
+
+test('inferred references are labeled separately and do not count as definite callers', async () => {
+  const run = fixture({ edges: [{ ...edge('regex.js', 'test', [2]), edge_type:'CALL_REFERENCE', inferred:false }] });
+  const reply = await run('pick');
+  assert.match(reply, /callers 0/);
+  assert.match(reply, /inferred candidates 1/);
+  assert.match(reply, /regex\.js:2 test\?/);
+});

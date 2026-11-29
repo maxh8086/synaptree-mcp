@@ -72,6 +72,53 @@ test('indexes new files, links calls across files, skips unchanged on re-run', a
   assert.equal(changed.indexed, 1);
 });
 
+test('v2 receiver proof keeps only the composition-root Llm call trusted', async () => {
+  const db = fakeDb();
+  const files = [
+    { rel: 'src/cli.js', source: "async function boot(){ const [, { Llm }] = await Promise.all([import('./db.js'), import('./llm.js')]); const store = new Store(); const llm = new Llm(store); return { llm }; } if (stdio) { const ctx = await boot(); } else { const { createApp } = await import('./server.js'); const ctx = await boot(); createApp(ctx); }" },
+    { rel: 'src/server.js', source: "export function createApp(ctx) { const re = /x/; re.test('x'); /x/.test('x'); make().test(); return ctx.llm.test(); }" },
+    { rel: 'src/llm.js', source: 'export class Llm { test() {} }' },
+  ];
+  await indexFiles(db, T, 'proj', files);
+  const calls = db.edges.filter((e) => e.type === 'CALLS' && e.to.endsWith('.test'));
+  const candidates = db.edges.filter((e) => e.type === 'CALL_REFERENCE' && e.to.endsWith('.test'));
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].to, 'proj.src.llm.Llm.test');
+  assert.equal(candidates.length, 1);
+  assert.equal(candidates[0].inferred, true);
+  assert.ok(!db.edges.some((e) => e.type === 'CALLS' && e.to === 'proj.src.llm.Llm.test' && e.from !== calls[0].from));
+});
+
+test('ready v2 no-op indexing keeps the project revision stable', async () => {
+  const db = fakeDb(); let ready = false, revision = 0, begins = 0, finishes = 0;
+  db.beginIndexBuild = async () => { begins++; ready = false; revision++; return `writer-${begins}`; };
+  db.finishIndexBuild = async () => { finishes++; ready = true; revision++; };
+  db.failIndexBuild = async () => { ready = false; };
+  db.indexReadState = async () => { if (!ready) throw Object.assign(new Error('index_rebuild_required'), { code:'index_rebuild_required' }); return {revision}; };
+  const files = [{ rel:'src/a.js', source:'export function a() {}' }];
+  await indexFiles(db, T, 'proj', files);
+  const before = { revision, begins, finishes };
+  await indexFiles(db, T, 'proj', files);
+  assert.deepEqual({revision,begins,finishes}, before);
+});
+
+test('any file write failure leaves readiness failed instead of publishing', async () => {
+  const db = fakeDb(); let ready = false, published = 0, failed = 0;
+  const replace = db.replaceFile;
+  db.beginIndexBuild = async () => { ready = false; return 'writer'; };
+  db.finishIndexBuild = async () => { published++; ready = true; };
+  db.failIndexBuild = async () => { failed++; ready = false; };
+  db.replaceFile = async (...args) => { if (args[1] === 'src/server.js') throw new Error('simulated write failure'); return replace(...args); };
+  const stats = await indexFiles(db, T, 'proj', [
+    {rel:'src/server.js',source:'export function createApp(ctx) {}'},
+    {rel:'src/llm.js',source:'export class Llm { test() {} }'},
+  ]);
+  assert.equal(stats.failed, 1);
+  assert.equal(published, 0);
+  assert.equal(failed, 1);
+  assert.equal(ready, false);
+});
+
 test('sha256 is stable', () => { assert.equal(sha256('x'), sha256('x')); });
 
 // --- ignore list, worktrees and pruning ---------------------------------------------------------

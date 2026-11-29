@@ -67,38 +67,53 @@ async function callers(ctx, args, includeTests, read) {
     `MATCH (n:${ROOT_LABEL} {${scope}, qualified_name:$q})<-[e:CALLS|CALL_REFERENCE|USAGE]-(c:${ROOT_LABEL} {${scope}})
       WHERE ${symbols}
       RETURN c.qualified_name AS qualified_name, c.name AS name, c.file_path AS file_path, c.start_line AS start_line,
-             c:File AS is_file, e.lines AS lines, e.line AS line, e.ambiguous AS ambiguous`, args);
+             c:File AS is_file, type(e) AS edge_type, e.lines AS lines, e.line AS line, e.ambiguous AS ambiguous, e.inferred AS inferred`, args);
   const grouped = new Map();
   for (const r of rows) {
     const key = r.qualified_name;
     if (!grouped.has(key)) grouped.set(key, { name: r.is_file ? path.posix.basename(r.file_path) : r.name,
-      file_path: r.file_path, start_line: r.start_line ?? 1, lines: new Set(), ambiguous: true });
+      file_path: r.file_path, start_line: r.start_line ?? 1, lines: new Set(), ambiguous: true, inferred: false });
     const row = grouped.get(key);
     row.ambiguous &&= r.ambiguous === true;
+    row.inferred ||= r.inferred === true || ['CALL_REFERENCE', 'USAGE'].includes(r.edge_type);
     for (const line of r.lines?.length ? r.lines : [r.line]) if (line > 0) row.lines.add(line);
   }
   const visible = [];
+  const candidates = [];
   let hidden = 0;
   for (const row of grouped.values()) {
     if (!includeTests && testFile.test(row.file_path)) { hidden++; continue; }
     row.lines = [...row.lines].sort((a, b) => a - b);
-    visible.push(row);
+    (row.inferred ? candidates : visible).push(row);
   }
   const first = r => r.lines[0] ?? r.start_line;
   visible.sort((a, b) => (a.file_path < b.file_path ? -1 : a.file_path > b.file_path ? 1 : 0) || first(a) - first(b) || a.name.localeCompare(b.name));
   const listed = visible.slice(0, 10);
+  const candidateListed = candidates.slice(0, 10);
   for (const row of listed) if (row.lines.length) {
     const lines = await read(row.file_path);
     row.text = lines?.[row.lines[0] - 1]?.trim().slice(0, 200);
   }
-  return { callers: listed, caller_count: visible.length, hidden };
+  for (const row of candidateListed) if (row.lines.length) {
+    const lines = await read(row.file_path);
+    row.text = lines?.[row.lines[0] - 1]?.trim().slice(0, 200);
+  }
+  return { callers: listed, caller_count: visible.length, hidden,
+    ...(candidateListed.length ? { candidate_callers: candidateListed, candidate_caller_count: candidates.length } : {}) };
 }
 
 export async function locate(ctx, { project, symbol, include_tests }, refresh = refreshIndex) {
   let note;
   try { await refresh(ctx, project); } catch (e) {
+    if (String(e.code ?? '').startsWith('index_')) throw e;
     note = ('# index not refreshed: ' + singleLine(e.message ?? e)).slice(0, 200);
   }
+  const t = { user_id: ctx.tenant.user_id, repo_name: project };
+  const read = () => locateData(ctx, { project, symbol, include_tests }, note);
+  return ctx.db.withReadyIndex ? ctx.db.withReadyIndex(t, read) : read();
+}
+
+async function locateData(ctx, { project, symbol, include_tests }, note) {
   const args = { u: ctx.tenant.user_id, r: project, q: symbol };
   const root = meta(ctx, project).root;
   const lookup = field => ctx.db.run(

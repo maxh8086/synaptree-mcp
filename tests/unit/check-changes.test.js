@@ -118,7 +118,7 @@ test('a removed name that is still referenced gives WARNING removed_symbol at th
     'src/use.js': "import { gone } from './lib.js';\nconsole.log(gone());\n",
   });
   await write(root, { 'src/lib.js': 'export const other = 1;\n' });
-  const rows = { refs: [{ file_path: 'src/use.js', refs: JSON.stringify({ v: 1, pending: [{ kind: 'call', name: 'gone', line: 2, from: -1 }], imports: [] }) }] };
+  const rows = { refs: [{ file_path: 'src/use.js', refs: JSON.stringify({ v: REFS_VERSION, pending: [{ kind: 'call', name: 'gone', line: 2, from: -1, receiverState: 'absent', receiverSegments: [] }], imports: [] }) }] };
   const text = renderChangeCheck(await checkChanges(ctxFor(root, { baseline: base, rows }), { project: 'p' }, refreshOk));
   assert.equal(text, `base ${short(base)}, 1 files changed, 0 blocking\nWARNING removed_symbol src/use.js:2 gone no longer defined`);
 });

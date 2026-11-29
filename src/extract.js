@@ -46,6 +46,23 @@ function splitCallee(text) {
   return { name: m[1], recv: /^[\w$.:>\-]*$/.test(recv) ? recv : '' };
 }
 
+function receiverEvidence(node, callSpec, callee) {
+  const explicit = callSpec.name ? node.childForFieldName(callSpec.recv) : null;
+  const recvNode = explicit ?? (callee && ['member_expression', 'optional_member_expression', 'member_access_expression', 'attribute'].includes(callee.type)
+    ? callee.childForFieldName('object') ?? callee.childForFieldName('value') ?? callee.namedChildren[0]
+    : null);
+  if (!recvNode) {
+    const isBare = callee && (ID_TYPES.has(callee.type) || callee.type === 'identifier');
+    return isBare || (callSpec.name && !node.childForFieldName(callSpec.recv))
+      ? { receiverState: 'absent', recv: '', receiverSegments: [] }
+      : { receiverState: 'opaque', recv: '', receiverSegments: [] };
+  }
+  const recv = recvNode.text.trim();
+  const segments = /^[A-Za-z_$][\w$]*(?:\s*\.\s*[A-Za-z_$][\w$]*)*$/.test(recv)
+    ? recv.split('.').map((s) => s.trim()) : null;
+  return { receiverState: segments ? 'parsed' : 'opaque', recv: clip(recv, 160), receiverSegments: segments ?? [] };
+}
+
 function idsIn(node, out = []) {
   if (ID_TYPES.has(node.type) && node.type !== 'property_identifier' && node.type !== 'field_identifier') out.push(node.text);
   else for (const c of node.namedChildren) idsIn(c, out);
@@ -183,21 +200,28 @@ export function extractTree(tree, source, cfg) {
     const callSpec = cfg.calls?.[t];
     if (callSpec) {
       let name = null; let recv = '';
+      let callee = null;
       if (callSpec.name) {
         const n = node.childForFieldName(callSpec.name);
         name = n?.text ?? null;
         recv = node.childForFieldName(callSpec.recv)?.text ?? '';
       } else {
-        const c = callSpec.callee ? node.childForFieldName(callSpec.callee) : node.firstNamedChild;
-        const sp = c ? splitCallee(c.text) : null;
-        if (sp) ({ name, recv } = sp);
+        callee = callSpec.callee ? node.childForFieldName(callSpec.callee) : node.firstNamedChild;
+        const property = callee && ['member_expression', 'optional_member_expression', 'member_access_expression', 'attribute'].includes(callee.type)
+          ? callee.childForFieldName('property') ?? callee.childForFieldName('field') ?? callee.childForFieldName('attribute') : null;
+        if (property) { name = property.text; recv = (callee.childForFieldName('object') ?? callee.childForFieldName('value') ?? callee.namedChildren[0])?.text ?? ''; }
+        else {
+          const sp = callee ? splitCallee(callee.text) : null;
+          if (sp) ({ name, recv } = sp);
+        }
       }
       if (name && IDENT.test(name.replace(/!$/, ''))) {
         if (cfg.importCalls?.includes(name) && !recv) {
           const arg = node.text.match(/["']([^"']+)["']/);
           if (arg) out.imports.push(`${name}("${arg[1]}")`);
         } else {
-          addRef({ kind: 'call', name: name.replace(/!$/, ''), recv: clip(recv, 80), line: node.startPosition.row + 1 });
+          const evidence = receiverEvidence(node, callSpec, callee);
+          addRef({ kind: 'call', name: name.replace(/!$/, ''), recv: evidence.recv || clip(recv, 160), ...evidence, line: node.startPosition.row + 1 });
           if (cfg.routes && HTTP.has(name) && /^(app|router|server|api|route)s?$/i.test(recv)) {
             const p = /^\s*\(\s*["'`]([^"'`]+)["'`]/.exec(node.childForFieldName('arguments')?.text ?? '');
             if (p) out.routes.push({ method: name.toUpperCase(), path: p[1], line: node.startPosition.row + 1, handler: null });
