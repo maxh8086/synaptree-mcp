@@ -135,6 +135,11 @@ export function renderLocate(o) {
       lines.push(`${c.file_path}:${c.lines.join(',') || c.start_line} ${c.name}${c.ambiguous ? '?' : ''}` + (c.text ? ': ' + c.text : ''));
     }
     if (o.caller_count > o.callers.length) lines.push(`# +${o.caller_count - o.callers.length} more callers`);
+    if (o.candidate_callers?.length) {
+      lines.push(`inferred candidates ${o.candidate_caller_count}`);
+      for (const c of o.candidate_callers) lines.push(`${c.file_path}:${c.lines.join(',') || c.start_line} ${c.name}?` + (c.text ? ': ' + c.text : ''));
+      if (o.candidate_caller_count > o.candidate_callers.length) lines.push(`# +${o.candidate_caller_count - o.candidate_callers.length} more inferred candidates`);
+    }
     if (o.definitions > 3) lines.push(`# callers may be incomplete: ${o.definitions} definitions share this name; check search_code`);
   }
   return lines.join('\n');

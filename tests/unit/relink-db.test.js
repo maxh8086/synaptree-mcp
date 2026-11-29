@@ -13,7 +13,7 @@ function recorder(dirty = true) {
       const log = []; writes.push(log);
       return fn({ run: async (q,params) => {
         log.push({q,params});
-        const rows = q.includes(' AS seq') ? [{seq:2,linked:1}] : [];
+        const rows = q.includes(' AS seq') ? [{seq:2,linked:1}] : q.includes('RETURN true AS ok') ? [{ok:true}] : [];
         return { records:rows.map((r) => ({get:(k) => r[k],toObject:() => r})) };
       } });
     },
@@ -48,11 +48,31 @@ test('dirty relink locks, reads, rebuilds and checkpoints in one transaction', a
   assert.equal(await clean.db.relink(tenant,assert.fail),null); assert.equal(clean.writes.length,0);
 });
 
-test('trace ingestion sets observed only on creation and leaves existing line data alone', async () => {
-  const {db} = recorder(); let query;
-  db.run = async (q) => { query = q; return []; };
+test('trace ingestion uses one atomic revisioned write and sets observed only on creation', async () => {
+  const {db,writes} = recorder();
   const result = await runTool({db,tenant},'ingest_traces',{project:'p',edges:[{from:'a',to:'b'}]});
   assert.deepEqual(result,{ingested:1});
-  assert.match(query,/MERGE.*ON CREATE SET e.observed\s*=\s*true/s);
-  assert.doesNotMatch(query,/line|ON MATCH|write_seq/);
+  const queries = writes[0].map((x) => x.q).join('\n');
+  assert.match(queries,/SET s\.lock = true/);
+  assert.match(queries,/MERGE.*ON CREATE SET e\.observed\s*=\s*true/s);
+  assert.match(queries,/s\.revision = coalesce\(s\.revision,0\) \+ 1/);
+  assert.doesNotMatch(queries,/line|ON MATCH/);
+});
+
+test('graph import publishes an explicit unverified state and demotes imported CALLS', async () => {
+  const {db,writes} = recorder();
+  await db.importGraph(tenant, [{label:'Function',qualified_name:'a'},{label:'Function',qualified_name:'b'}], [{type:'CALLS',from:'a',to:'b'}]);
+  const queries = writes[0];
+  assert.match(queries[0].q,/readiness = 'imported'/);
+  const edgeWrite = queries.find((x) => x.q.includes('e:CALL_REFERENCE'));
+  assert.ok(edgeWrite);
+  assert.equal(edgeWrite.params.rows[0].inferred, true);
+});
+
+test('ready graph reads reject a changed project revision after the query', async () => {
+  const {db} = recorder(); let revision = 4;
+  db.run = async (q) => q.includes('RETURN s.readiness')
+    ? [{readiness:'ready',policy:2,revision,written:3,linked:3}] : [];
+  assert.equal(await db.withReadyIndex(tenant, async () => 'result'), 'result');
+  await assert.rejects(db.withReadyIndex(tenant, async () => { revision++; return 'stale'; }), { code:'index_rebuild_required' });
 });

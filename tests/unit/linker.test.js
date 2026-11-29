@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { LANGS } from '../../src/langs.js';
 import { parseSource } from '../../src/parser.js';
 import { extractTree, extractLite } from '../../src/extract.js';
-import { buildFile, NameIndex, linkRefs, resolveImports } from '../../src/linker.js';
+import { buildFile, NameIndex, linkRefs, resolveImports, proveLlmBinding } from '../../src/linker.js';
 
 const ts = async (file, src) => {
   const t = await parseSource(LANGS.typescript, src);
@@ -45,6 +45,36 @@ test('relative imports resolve to indexed files only', () => {
   const known = new Set(['src/a.ts', 'src/util/index.ts']);
   const r = resolveImports('src/main.ts', ["import x from './a'", "import y from './util'", "import z from 'lodash'"], known);
   assert.deepEqual(r.sort(), ['src/a.ts', 'src/util/index.ts']);
+});
+
+test('receiver evidence separates bare, recognized candidates and opaque receiver syntax', async () => {
+  const src = 'class Regex { test() {} }\nfunction helper() {}\nfunction caller(re) { helper(); re.test(); /x/.test("x"); make().test(); }\n';
+  const tree = await parseSource(LANGS.javascript, src);
+  const f = buildFile('proj', 'src/a.js', extractTree(tree, src, LANGS.javascript), { lang: 'javascript' });
+  const testRefs = f.pending.filter((r) => r.name === 'test');
+  assert.deepEqual(testRefs.map((r) => r.receiverState), ['parsed', 'opaque', 'opaque']);
+  const edges = linkRefs(f.pending, indexOf(f));
+  assert.ok(edges.some((e) => e.type === 'CALLS' && e.to === 'proj.src.a.helper'));
+  assert.ok(edges.some((e) => e.type === 'CALL_REFERENCE' && e.to === 'proj.src.a.Regex.test' && e.inferred));
+  assert.ok(!edges.some((e) => e.type === 'CALLS' && e.to === 'proj.src.a.Regex.test'));
+  assert.equal(edges.filter((e) => e.to === 'proj.src.a.Regex.test' && e.type === 'CALL_REFERENCE').length, 1);
+  const other = await ts('src/other.ts', 'class Other { test() {} }');
+  const ambiguous = linkRefs([{ kind:'call', name:'test', recv:'subject', receiverState:'parsed', receiverSegments:['subject'], fromQn:'proj.src.c.caller', filePath:'src/c.ts', line:1 }], indexOf(f, other));
+  assert.equal(ambiguous.length, 2);
+  assert.ok(ambiguous.every((e) => e.type === 'CALL_REFERENCE' && e.inferred && e.ambiguous));
+});
+
+test('Llm receiver proof requires unique sibling imports and direct boot-to-factory binding', () => {
+  const files = [
+    { rel: 'src/cli.js', source: "import { Llm } from './llm.js'; async function boot(){ const store = new Store(); const llm = new Llm(store); return { llm }; } if (mode === 'serve') { const { createApp } = await import('./server.js'); const ctx = await boot(); createApp(ctx); }" },
+    { rel: 'src/server.js', source: 'export function createApp(ctx) { return ctx.llm.test(); }' },
+    { rel: 'src/llm.js', source: 'export class Llm { test() {} }' },
+  ];
+  assert.deepEqual(proveLlmBinding(files), [{ filePath: 'src/server.js', line: 1, name: 'test', recv: 'ctx.llm', owner: 'Llm' }]);
+  assert.deepEqual(proveLlmBinding([...files, { rel: 'other/llm.js', source: 'export class Llm { test() {} }' }]), proveLlmBinding(files));
+  const reassigned = [...files];
+  reassigned[1] = { ...files[1], source: 'export function createApp(ctx) { ctx = {}; return ctx.llm.test(); }' };
+  assert.deepEqual(proveLlmBinding(reassigned), []);
 });
 
 test('terraform: variable reference links to the variable', () => {
