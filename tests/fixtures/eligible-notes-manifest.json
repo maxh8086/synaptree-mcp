@@ -1,0 +1,25 @@
+{
+  "schema": "synaptree-eligible-notes/1",
+  "owner": "test-owner",
+  "revision": 1,
+  "entries": [
+    {
+      "id": "legacy:adr:ADR-007",
+      "kind": "adr",
+      "source_id": "ADR-007",
+      "reason": "Current rollback policy"
+    },
+    {
+      "id": "legacy:memory:.synaptree/memory/20260101-release.md",
+      "kind": "memory",
+      "source_id": ".synaptree/memory/20260101-release.md",
+      "reason": "Approved release decision"
+    },
+    {
+      "id": "legacy:guardrail:D3",
+      "kind": "guardrail",
+      "source_id": "D3",
+      "reason": "Current project decision"
+    }
+  ]
+}

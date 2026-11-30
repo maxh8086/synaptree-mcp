@@ -407,6 +407,26 @@ This is a second graph beside the Tree-sitter index, held in `ASTNode` and `Sema
 | `synaptree_record_decision` | `title`, `content`, `relatedComponents`, optional `project` | Writes `.synaptree/memory/<time>-<title>.md`, embeds it and links it to the named symbols. Names that match nothing are returned as `unresolved`. |
 | `synaptree_search_memory` | `query`, `targetComponentName`, optional `project`, `limit` (1-20, default 5) | Returns note chunks ranked by similarity, with a bonus for notes linked within two relationships of the target. |
 
+### Authored notes and portable backup
+
+Authored notes live in separate Neo4j labels and are scoped by tenant and project. Code graph rebuild, import, and purge operations do not touch them. The MCP tools are available in the full profile; the core tool profile remains unchanged.
+
+| Tool | Main arguments | Behavior |
+| --- | --- | --- |
+| `search_notes` | `project`, optional `query`, `origin` (`all`, `authored`, `legacy`), `include_archived`, `limit` (1–50), `cursor` | Bounded text matching in stable ID order; returns compact excerpts and a continuation cursor. Archived notes are excluded by default. |
+| `get_note` | `project`, stable `id`, optional `include_body` | Reads an authored note or an explicitly eligible legacy note. Authored archived notes remain readable by ID. |
+| `save_note` | Create: `project`, `request_key`, `title`, `body`, optional typed `links`. Update: `project`, `id`, `expected_revision`, `title`, `body`, optional `links` | Create is idempotent for the same request key and payload. Updates use compare-and-set revisions. Link intent may point to a note ID or a qualified code symbol plus repository-relative file path. |
+| `set_note_state` | `project`, `id`, `expected_revision`, `state` (`archive` or `restore`) | Changes archive state without deleting the note or its request-key mapping. |
+
+The version 1 portable backup is capped at 10 MiB and restores atomically without overwriting conflicts. Identical records and request keys are no-ops; conflicting records reject the full import. Use the canonical CLI:
+
+```bash
+synaptree-mcp notes export --project <project> --output <file.json>
+synaptree-mcp notes import --project <project> --input <file.json>
+```
+
+Legacy ADR JSON records, memory Markdown files, and effective `DECIDED` project guardrail decisions appear only when a project owner lists them in `.synaptree/eligible-notes.json`. These sources remain authoritative and are not migrated or modified. The manifest format, fixture, and provenance fields are documented in [Eligible legacy notes](docs/eligible-notes-manifest.md).
+
 Setup:
 
 ```bash

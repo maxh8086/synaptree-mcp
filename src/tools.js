@@ -25,6 +25,8 @@ import { locate, readLines, searchText, TEST_PATH } from './locate.js';
 import { git } from './git.js';
 import { runCompletionGate, utilDirExists } from './scan-gate.js';
 import { checkChanges } from './check-changes.js';
+import { getAuthoredNote, importNotes, saveNote, searchAuthoredNotes, setNoteState } from './note-store.js';
+import { getEligibleLegacyNote, listEligibleLegacyNotes, legacyNoteExcerpt } from './note-legacy.js';
 
 const DAY = 86_400_000;
 const STALE_DAYS = 90;
@@ -230,6 +232,68 @@ export function buildTools() {
   }, async (ctx,a) => {
     const name=a.project||process.env.SYNAPTREE_PROJECT||path.basename(ctx.cfg.workspaceRoot||process.cwd());
     return searchMemory(ctx.db,tenant(ctx,name),{...a},ctx.embedder);
+  });
+
+  const noteLink = z.discriminatedUnion('type', [
+    z.object({ type:z.literal('note'), id:z.string().min(1).max(300) }),
+    z.object({ type:z.literal('symbol'), qualified_name:z.string().min(1).max(1000), file_path:z.string().min(1).max(1000) }),
+  ]);
+  const rejectLegacyWrite = async (ctx, projectName, id) => {
+    if (!id?.startsWith('legacy:')) return;
+    const legacy=await getEligibleLegacyNote(ctx,projectName,meta(ctx,projectName).root ?? null,id);
+    const workflow={adr:'manage_adr',memory:'edit the source Markdown file',guardrail:'record_decision'}[legacy.source.kind];
+    throw new HttpError(409,`Legacy ${legacy.source.kind} notes are read only; update the source through ${workflow}.`,
+      {code:'legacy_note_read_only',source_workflow:workflow,source_id:legacy.source.source_id});
+  };
+  add('search_notes', 'Search eligible project notes and authored notes by a bounded text match.', {
+    project, query:z.string().max(1000).optional(), origin:z.enum(['all','authored','legacy']).optional(), include_archived:z.boolean().optional(),
+    limit:z.number().int().min(1).max(50).optional(), cursor:z.string().max(500).optional(),
+  }, async (ctx,a) => {
+    const origin=a.origin ?? 'all'; const limit=a.limit ?? 20; const query=(a.query ?? '').toLowerCase();
+    const authored=origin==='legacy' ? { notes:[], next_cursor:null } : await searchAuthoredNotes(ctx.db,tenant(ctx,a.project),{
+      query:a.query ?? '', include_archived:a.include_archived, limit, cursor:a.cursor ? Buffer.from(a.cursor).toString('base64url') : '' });
+    let legacy=[];
+    if (origin!=='authored') {
+      const root=meta(ctx,a.project).root ?? null;
+      legacy=await listEligibleLegacyNotes(ctx,a.project,root);
+      legacy=legacy.filter(n=>n.id>(a.cursor ?? '') && (!query || `${n.title}\n${n.body}`.toLowerCase().includes(query)));
+    }
+    const all=[...authored.notes.map(n=>({...n, origin:'authored'})),...legacy.map(legacyNoteExcerpt)]
+      .sort((x,y)=>x.id < y.id ? -1 : x.id > y.id ? 1 : 0);
+    const page=all.slice(0,limit); const hasMore=all.length>limit || !!authored.next_cursor;
+    return { notes:page, next_cursor:hasMore && page.length ? page.at(-1).id : null,
+      scope:{ project:a.project, origin, archived:a.include_archived ? 'included':'excluded', match:query ? 'text':'all' } };
+  });
+
+  add('get_note', 'Read one authored or explicitly eligible legacy note by stable project-scoped ID.', {
+    project, id:z.string().min(1).max(500), include_body:z.boolean().optional(),
+  }, async (ctx,a) => {
+    const t=tenant(ctx,a.project);
+    let note;
+    if (a.id.startsWith('legacy:')) note=await getEligibleLegacyNote(ctx,a.project,meta(ctx,a.project).root ?? null,a.id);
+    else note=await getAuthoredNote(ctx.db,t,a.id);
+    if (!a.include_body) return { ...legacyNoteExcerpt(note), project:a.project };
+    return { ...note, project:a.project };
+  });
+
+  add('save_note', 'Create or compare-and-set an authored project note while preserving typed link intent.', {
+    project, id:z.string().min(1).max(300).optional(), expected_revision:z.number().int().min(1).optional(), request_key:z.string().min(1).max(200).optional(),
+    title:z.string().min(1).max(300), body:z.string().min(1).max(65536), links:z.array(noteLink).max(50).optional(),
+  }, async (ctx,a) => {
+    await rejectLegacyWrite(ctx,a.project,a.id);
+    if (a.id === undefined && a.expected_revision !== undefined) throw new HttpError(400,'create cannot include expected_revision');
+    if (a.id !== undefined && (a.request_key !== undefined || a.expected_revision === undefined)) throw new HttpError(400,'update requires expected_revision and cannot include request_key');
+    if (a.id === undefined && a.request_key === undefined) throw new HttpError(400,'create requires request_key');
+    const note=await saveNote(ctx.db,tenant(ctx,a.project),a);
+    return { project:a.project, id:note.id, revision:note.revision, archived:note.archived, title:note.title, links:note.links };
+  });
+
+  add('set_note_state', 'Archive or restore an authored note without deleting its history or stable ID.', {
+    project, id:z.string().min(1).max(300), expected_revision:z.number().int().min(1), state:z.enum(['archive','restore']),
+  }, async (ctx,a) => {
+    await rejectLegacyWrite(ctx,a.project,a.id);
+    const note=await setNoteState(ctx.db,tenant(ctx,a.project),a);
+    return { project:a.project, id:note.id, revision:note.revision, archived:note.archived };
   });
 
   add('index_status', 'Counts and sync/staleness state for one project.', { project },
