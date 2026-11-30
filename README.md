@@ -429,6 +429,10 @@ Legacy ADR JSON records, memory Markdown files, and effective `DECIDED` project 
 
 Repository note IDs use their tracked repository-relative path, such as `repo:docs/adr/007.md`. The read-only projection resolves `[[Title#Heading|label]]`, explicit `repo:`, `note:`, and eligible `legacy:` IDs, plus relative Markdown links. Duplicate heading anchors receive document-order suffixes (`rollback`, `rollback-2`). Missing and ambiguous targets are reported in the outgoing relationship status. Incomplete source scans are returned with pending freshness.
 
+The browser UI keeps the existing depth-lane Trace view and adds a Graph mode in the same workspace. **Graph / Current trace** uses the already loaded, filtered trace. **Graph / Whole project** browses eligible repository, authored, and legacy notes, including isolated notes. Use origin and folder groups or text search to reach notes outside the bounded 120-node canvas view. The existing Graph navigation entry is now named **Table**; old `?tab=Graph` links continue to open that table. A direct whole-project link uses `?tab=Trace&mode=Graph&scope=project&project=<name>`.
+
+The read-only `GET /api/v1/note-graph` route supports `action=overview|notes|search|detail`, with `project`, `group`, `query`, `id`, `origin`, `include_archived`, `limit`, and opaque cursors as applicable. Overview returns origin/folder groups and a bounded canvas payload. Group enumeration and search page the full captured projection, and detail pages outgoing links and backlinks. Cursors bind the project, operation, filters, and projection generation; a changed snapshot returns `409 cursor_expired` so the caller can restart. Responses report `generation`, `freshness`, `source_status` (`current`, `incomplete`, or `unavailable`), `incomplete_sources`, and visual truncation separately. `GET /api/v1/projects` advertises `capabilities.note_graph`; older servers keep Current trace and Table available and report Whole project unavailable.
+
 Setup:
 
 ```bash

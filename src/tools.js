@@ -28,6 +28,7 @@ import { checkChanges } from './check-changes.js';
 import { getAuthoredNote, getAuthoredNoteSequence, importNotes, listAuthoredNotesForProjection, saveNote, searchAuthoredNotePage, setNoteState } from './note-store.js';
 import { getEligibleLegacyNote, listEligibleLegacyNotes, legacyNoteExcerpt } from './note-legacy.js';
 import { buildNoteProjection, decodeNoteCursor, encodeNoteCursor, listRepositoryNotes, resolveNotePage } from './note-projection.js';
+import { noteGraphResult } from './note-graph.js';
 
 const DAY = 86_400_000;
 const STALE_DAYS = 90;
@@ -267,6 +268,45 @@ export function buildTools() {
     projection.incomplete_sources=[...new Set(incomplete_sources)];
     return projection;
   };
+  add('note_graph', 'Browse and search the complete eligible note graph for one project with generation-bound pages.', {
+    project, action:z.enum(['overview','notes','search','detail']).optional(), group:z.string().max(500).optional(),
+    query:z.string().max(1000).optional(), id:z.string().max(500).optional(), origin:z.enum(['all','repo','authored','legacy']).optional(),
+    include_archived:z.boolean().optional(), limit:z.number().int().min(1).max(50).optional(), cursor:z.string().max(500).optional(),
+    outgoing_cursor:z.string().max(500).optional(), backlinks_cursor:z.string().max(500).optional(),
+  }, async (ctx,a) => {
+    const before=await getAuthoredNoteSequence(ctx.db,tenant(ctx,a.project));
+    const projection=await noteProjection(ctx,a.project);
+    const after=await getAuthoredNoteSequence(ctx.db,tenant(ctx,a.project));
+    if (before!==after) projection.incomplete_sources=[...new Set([...(projection.incomplete_sources ?? []),'authored_notes_changed_during_read'])];
+    projection.generation=sha256(JSON.stringify([projection.generation,before,after]));
+    const result=noteGraphResult(projection,{...a,project:a.project,action:a.action ?? 'overview',origin:a.origin ?? 'all'});
+    const symbols=result.action==='detail' ? result.outgoing.items.filter((link)=>link.form==='symbol') : [];
+    if (symbols.length && typeof ctx.db.withReadyIndex==='function' && typeof ctx.db.indexReadState==='function') {
+      try {
+        const refs=symbols.map((link)=>({qualified_name:link.qualified_name,file_path:link.file_path}));
+        const checked=await ctx.db.withReadyIndex(tenant(ctx,a.project),async()=>{
+          const state=await ctx.db.indexReadState(tenant(ctx,a.project));
+          if (state.readiness!=='ready') return {ready:false,rows:[]};
+          const rows=await ctx.db.run(`UNWIND $refs AS ref
+            MATCH (n:${ROOT_LABEL} {user_id:$u, repo_name:$p, qualified_name:ref.qualified_name, file_path:ref.file_path})
+            WHERE NOT n:File AND NOT n:Folder AND NOT n:Project
+            RETURN DISTINCT n.qualified_name AS qualified_name, n.file_path AS file_path, labels(n) AS labels`,
+          {u:ctx.tenant.user_id,p:a.project,refs});
+          return {ready:true,rows};
+        });
+        if (checked?.ready) {
+          const rows=new Map(checked.rows.map((row)=>[`${row.get?.('qualified_name')??row.qualified_name}\0${row.get?.('file_path')??row.file_path}`,row]));
+          for (const link of symbols) {
+            const row=rows.get(`${link.qualified_name}\0${link.file_path}`);
+            if (!row) { link.status='unresolved'; continue; }
+            link.status='resolved';link.target_id=`symbol:${link.file_path}::${link.qualified_name}`;
+            link.symbol={qualified_name:link.qualified_name,file_path:link.file_path,labels:row.get?.('labels')??row.labels??[]};
+          }
+        }
+      } catch { /* An unavailable or rebuilding code index leaves symbol intent pending. */ }
+    }
+    return result;
+  });
   add('search_notes', 'Search eligible project notes and authored notes by a bounded text match.', {
     project, query:z.string().max(1000).optional(), origin:z.enum(['all','repo','authored','legacy']).optional(), include_archived:z.boolean().optional(),
     limit:z.number().int().min(1).max(50).optional(), cursor:z.string().max(500).optional(),
