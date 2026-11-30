@@ -223,24 +223,10 @@ export function QueryTab({ project }) {
 }
 
 export function ChatTab({ project }) {
-  const [msgs, setMsgs] = useState([{ role: 'bot', text: `Ask anything about ${project}. Answers come from the graph via your configured LLM.` }]);
-  const [text, setText] = useState('');
-  const [busy, setBusy] = useState(false);
-  const send = async () => {
-    const t = text.trim(); if (!t || busy) return;
-    setMsgs((m) => [...m, { role: 'user', text: t }]); setText(''); setBusy(true);
-    let reply;
-    try { reply = (await post('/chat', { project, message: t })).reply; }
-    catch { reply = '(demo) The server is not reachable, so no LLM answered. When live, this uses the graph tools and your LLM settings.'; }
-    setMsgs((m) => [...m, { role: 'bot', text: reply }]); setBusy(false);
-  };
+  const [msgs] = useState([{ role: 'bot', text: `To ask about ${project}, open Trace, select an indexed node, then use Ask in the inspector. That sends the selected symbol with your question and shows its evidence.` }]);
   return (
     <div className="tab">
       <div className="chat">{msgs.map((m, i) => <div key={i} className={`msg ${m.role}`}>{m.text}</div>)}</div>
-      <div style={{ display: 'flex', gap: 8 }}>
-        <input type="text" value={text} placeholder="e.g. who calls getConnection?" onChange={(e) => setText(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && send()} />
-        <button className="btn" disabled={busy} onClick={send}>{busy ? '…' : 'Send'}</button>
-      </div>
     </div>
   );
 }

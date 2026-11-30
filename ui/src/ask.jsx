@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 
 async function call(path, opts) {
   const r = await fetch(`/api/v1${path}`, opts);
@@ -17,15 +17,16 @@ export function AskPanel({ project, element, isNode, live }) {
   const [q, setQ] = useState('');
   const [depth, setDepth] = useState(2);
   const [busy, setBusy] = useState(false);
-  const [answer, setAnswer] = useState(null);
-  const [gate, setGate] = useState(null);
+  const [evidence, setEvidence] = useState(null);
+  const requestId = useRef(0);
 
   useEffect(() => {
-    setAnswer(null); setGate(null); setMsg('');
-    if (!live) { setNote(''); setSaved(''); return; }
+    requestId.current++; setEvidence(null); setMsg(''); setBusy(false);
+    if (!live) { setNote(''); setSaved(''); return () => { requestId.current++; }; }
     call(`/annotations?project=${encodeURIComponent(project)}`)
       .then((r) => { const t = r.annotations?.[element] ?? ''; setNote(t); setSaved(t); })
       .catch(() => {});
+    return () => { requestId.current++; };
   }, [project, element, live]);
 
   if (!live) return <p className="hint">Notes and questions need a connected backend.</p>;
@@ -34,17 +35,19 @@ export function AskPanel({ project, element, isNode, live }) {
     try { await postJson('/annotations', { project, element, note }); setSaved(note); setMsg(note.trim() ? 'Note saved (index only).' : 'Note removed.'); }
     catch (e) { setMsg(`Not saved: ${e.message}`); }
   };
-  const ask = async (extra = {}) => {
+  const ask = async () => {
     if (!q.trim()) return;
-    setBusy(true); setMsg(''); setAnswer(null);
+    const id = ++requestId.current;
+    setBusy(true); setMsg(''); setEvidence(null);
     try {
-      const r = await postJson('/chat', { project, qualified_name: element, question: q, depth, ...extra });
-      if (r.needs_approval) { setGate(r); return; }
-      if (r.ok === false) { setGate(null); setMsg(r.error || 'Request refused.'); return; }
-      setGate(null); setAnswer(r.answer ?? r.text ?? r.content ?? JSON.stringify(r, null, 2));
-    } catch (e) { setMsg(e.message); } finally { setBusy(false); }
+      const r = await postJson('/chat', { project, qualified_name: element, question: q, depth });
+      if (id !== requestId.current) return;
+      if (r.ok === false) { setMsg(r.error || 'Request refused.'); return; }
+      setEvidence(r);
+    } catch (e) { if (id === requestId.current) setMsg(e.message); } finally { if (id === requestId.current) setBusy(false); }
   };
-  const strong = gate?.tier === 'strong';
+  const nodes = new Map((evidence?.nodes ?? []).map((node) => [node.id, node]));
+  const edges = new Map((evidence?.edges ?? []).map((edge) => [edge.id, edge]));
 
   return (
     <div className="ask">
@@ -63,19 +66,26 @@ export function AskPanel({ project, element, isNode, live }) {
           </div>
         </>
       )}
-      {gate && (
-        <div className={`ask-gate${strong ? ' strong' : ''}`} role="alert">
-          {strong
-            ? <>This would send about <b>{gate.estimated_tokens.toLocaleString()}</b> tokens, above the hard limit. Narrow the scope (lower depth, pick a smaller symbol) or send anyway.</>
-            : <>This would send about <b>{gate.estimated_tokens.toLocaleString()}</b> tokens. Continue?</>}
-          <div className="ins-actions">
-            {strong && <button onClick={() => { setGate(null); setDepth((d) => Math.max(1, d - 1)); }}>Narrow scope</button>}
-            <button onClick={() => ask({ approval_id: gate.approval_id, send_anyway: strong })}>{strong ? 'Send anyway' : 'Approve'}</button>
-            <button onClick={() => setGate(null)}>Cancel</button>
-          </div>
+      {evidence && (
+        <div className="flow-evidence" aria-live="polite">
+          {evidence.coverage?.status === 'empty' && <p>No eligible relationships were found within this depth.</p>}
+          {evidence.coverage?.status === 'partial' && <p role="status">Partial evidence: {(evidence.coverage.reasons ?? []).join(', ')}. This bounded view cannot establish graph-wide absence.</p>}
+          {(evidence.paths ?? []).map((path, i) => (
+            <div className="flow-evidence-path" key={`${i}-${path.edges.join('-')}`}>
+              {path.edges.map((id, j) => {
+                const edge = edges.get(id); const from = nodes.get(edge?.from); const to = nodes.get(edge?.to);
+                if (!edge) return null;
+                return <div key={id}>
+                  <span>{from?.qualified_name ?? edge.from} —[{edge.type}; {edge.provenance ?? 'unknown provenance'}{edge.call_trust ? `; ${edge.call_trust}` : ''}]→ {to?.qualified_name ?? edge.to}</span>
+                  {edge.source && <small>Source: {edge.source.file_path}:{edge.source.start_line}{edge.source.end_line !== edge.source.start_line ? `-${edge.source.end_line}` : ''}</small>}
+                  {j === path.edges.length - 1 && to?.source && <small>Node: {to.source.file_path}:{to.source.start_line}-{to.source.end_line}</small>}
+                </div>;
+              })}
+            </div>
+          ))}
+          <details><summary>Evidence package</summary><pre className="ins-code">{JSON.stringify(evidence, null, 2)}</pre></details>
         </div>
       )}
-      {answer && <pre className="ins-code">{answer}</pre>}
       {msg && <p className="hint">{msg}</p>}
     </div>
   );

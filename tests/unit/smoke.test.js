@@ -14,6 +14,7 @@ function makeCtx(rows = () => []) {
   const calls = [];
   const db = {
     async run(cy, params) { calls.push({ cy, params }); return rows(cy, params); },
+    async readTransaction(_timeout, work) { return work(this); },
     async importGraph(t, nodes, edges) { calls.push({ imported: { t, nodes, edges } }); },
     async ping() { return true; },
   };

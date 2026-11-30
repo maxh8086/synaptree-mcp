@@ -196,7 +196,7 @@ Start the server and open <http://localhost:8787/ui/>. Light and dark themes are
   3 or 6 more months.
 - **Settings:** read-only database connections (PostgreSQL, MySQL, Oracle, ODBC, SQLite, MongoDB),
   LLM provider (Local or API) with editable token guardrails (paid sources only, conservative defaults).
-- **Query / Chat:** read-only Cypher and questions answered from the graph.
+- **Query / Chat:** read-only Cypher. Chat directs users to Trace to select an indexed node and ask from its inspector.
 
 ## Quick start
 
@@ -375,12 +375,16 @@ any project name, validating labels and edge types first. Use it to back up, mov
 Code graph and memory: `synaptree_map_codebase`, `synaptree_record_decision`, `synaptree_search_memory`
 (see [Code graph and semantic memory](#code-graph-and-semantic-memory)).
 
-LLM: `estimate_cost`, `ask_flow`, `summarize_symbol`, `get_llm_settings`, `set_llm_settings`,
-`get_usage`. Most calls arrive through MCP from the Claude or Codex chat. Guardrails apply only to a
-paid remote API source: asks under 50k tokens run, 50k-100k need approval, above 100k need a strong
-confirmation, plus a per-minute call cap, a daily budget and a timeout. A local LLM, and calls that
-generate annotations (`summarize_symbol`), are exempt. All limits are editable in Settings or via
-`set_llm_settings`; the defaults are conservative.
+`ask_flow` returns a bounded `synaptree-flow-evidence/1` package of indexed nodes, stored edges,
+continuous paths, coverage and host-neutral grounding guidance. The connected MCP host drafts the
+answer. Synaptree does not call a model or read generation settings for this tool. Its guidance permits
+optional operator-controlled delegation and gives direct or delegated drafting the same first package.
+The selected-node Ask panel in Trace displays stored edge direction and source references.
+
+LLM: `estimate_cost` (legacy context estimate), `summarize_symbol`, `get_llm_settings`,
+`set_llm_settings`, `get_usage`. Guardrails apply only to model-backed operations using a paid remote
+API source. A local LLM and annotation summaries are exempt. Limits are editable in Settings or via
+`set_llm_settings`.
 
 Tokens saved (an estimate, not a measurement): successful MCP calls to `get_code_snippet`,
 `search_graph`, `trace_path` and `locate` record reply text actually sent (compact or JSON plus HUD, estimated

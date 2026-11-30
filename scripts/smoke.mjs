@@ -48,6 +48,6 @@ await call('snooze_project', { project, months: 3 });
 // delete_project guardrails (never actually deletes): dry run, then wrong name / no token must be refused.
 await call('delete_project', { project, dry_run: true }, (r, t) => !!json(t)?.delete_token);
 await call('delete_project', { project, confirm_name: 'wrong', confirm_phrase: 'yes, delete my repo', delete_token: 'bogus' }, (r) => r.isError === true);
-for (const n of ['summarize_symbol', 'ask_flow', 'set_llm_settings']) console.log(`INFO  ${n}  listed=${listed.includes(n)} (needs an LLM; not called)`);
+for (const n of ['summarize_symbol', 'ask_flow', 'set_llm_settings']) console.log(`INFO  ${n}  listed=${listed.includes(n)} (${n === 'ask_flow' ? 'evidence-only, not called' : 'uses model settings, not called'})`);
 console.log(`\n${listed.length} tools listed: ${listed.join(', ')}`);
 await client.close();
