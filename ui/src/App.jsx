@@ -11,6 +11,10 @@ import { toMermaid, toPng, toSvg, toCsv, download } from './export.js';
 import { ErdTab } from './erd.jsx';
 import { AskPanel } from './ask.jsx';
 import { GraphTab, ArchitectureTab, QueryTab, ChatTab, SyncTab, SettingsTab, DEMO_SYNC } from './tabs.jsx';
+import { TraceGraph } from './trace-graph.jsx';
+import { NoteGraph } from './NoteGraph.jsx';
+import { traceEdgeKey } from './graph-keys.js';
+import { captureTraceSnapshot, clearTraceSnapshot, isTraceRequestCurrent, restoreTraceSnapshot as takeTraceSnapshot } from './trace-snapshot.js';
 
 const LANE_COLOR = {
   ENTRYPOINT: '#ff7a4d',
@@ -102,8 +106,9 @@ const edgeTypes = { flow: FlowEdge };
 function build(trace, selected, selEdge) {
   const { pos, width, height } = layoutTrace(trace.nodes, trace.edges);
   const related = new Set();
-  if (selEdge != null && trace.edges[selEdge]) {
-    related.add(trace.edges[selEdge].from); related.add(trace.edges[selEdge].to);
+  const selectedEdge=selEdge==null?null:trace.edges.find((edge)=>traceEdgeKey(edge)===selEdge);
+  if (selectedEdge) {
+    related.add(selectedEdge.from); related.add(selectedEdge.to);
   } else if (selected) {
     related.add(selected);
     for (const e of trace.edges) if (e.from === selected || e.to === selected) { related.add(e.from); related.add(e.to); }
@@ -119,12 +124,12 @@ function build(trace, selected, selEdge) {
     })),
   ];
   const edges = trace.edges.map((e, i) => {
-    const hot = selEdge != null ? i === selEdge : (!selected || e.from === selected || e.to === selected);
+    const hot = selEdge != null ? traceEdgeKey(e) === selEdge : (!selected || e.from === selected || e.to === selected);
     return {
       id: `e${i}`, source: e.from, target: e.to, type: 'flow',
       ariaLabel: `${e.type} from ${trace.nodes.find((n) => n.id === e.from)?.name ?? e.from} to ${trace.nodes.find((n) => n.id === e.to)?.name ?? e.to}`,
       markerEnd: { type: MarkerType.ArrowClosed, color: EDGE_COLOR[e.type] ?? '#b0b6c3', width: 18, height: 18 },
-      data: { type: e.type, dur: 2.4, dim: !hot, calm: !focus || !hot, lane: i, showLabel: focus && hot },
+      data: { type: e.type, dur: 2.4, dim: !hot, calm: !focus || !hot, lane: i, showLabel: focus && hot, key:traceEdgeKey(e) },
     };
   });
   return { nodes, edges };
@@ -151,7 +156,7 @@ function Inspector({ trace, selected, selEdge, onClose, onPick, onReroot, projec
   const [code, setCode] = useState(null);
   useEffect(() => { setCode(null); }, [selected, selEdge]);
   const byId = new Map(trace.nodes.map((n) => [n.id, n]));
-  const edge = selEdge != null ? trace.edges[selEdge] : null;
+  const edge = selEdge != null ? trace.edges.find((row)=>traceEdgeKey(row)===selEdge) : null;
   const node = !edge && selected ? byId.get(selected) : null;
   if (!edge && !node) return null;
 
@@ -220,7 +225,7 @@ function Inspector({ trace, selected, selEdge, onClose, onPick, onReroot, projec
   );
 }
 
-const TABS = ['Graph', 'Trace', 'Architecture', 'ERD', 'Query', 'Chat', 'Sync', 'Settings'];
+const TABS = ['Table', 'Trace', 'Architecture', 'ERD', 'Query', 'Chat', 'Sync', 'Settings'];
 
 // BFS from root, limited by depth, direction and a node cap (nearest nodes win).
 // Also reports how many nodes the cap and the collapsed lanes left out.
@@ -251,6 +256,8 @@ export default function App() {
   const [baseFull, setFull] = useState(START);
   // Depth 4-5 loads in rings: depth 3 comes from /trace, deeper rings are fetched per visible frontier (see loadFrontier).
   const [extra, setExtra] = useState({ nodes: [], edges: [], expanded: [], rings: 0 });
+  const traceSnapshotRef = useRef(null);
+  const traceRequestEpoch = useRef(0);
   const full = useMemo(() => {
     if (!extra.nodes.length) return baseFull;
     const ids = new Set(baseFull.nodes.map((n) => n.id));
@@ -266,11 +273,14 @@ export default function App() {
   const [live, setLive] = useState(false);
   const [selected, setSelected] = useState(null);
   const [selEdge, setSelEdge] = useState(null);
-  const [tab, setTab] = useState(() => { const t = new URLSearchParams(location.search).get('tab'); return TABS.find((x) => x.toLowerCase() === (t ?? '').toLowerCase()) ?? 'Trace'; });
+  const [tab, setTab] = useState(() => { const t = new URLSearchParams(location.search).get('tab'); return (t ?? '').toLowerCase()==='graph'?'Table':TABS.find((x) => x.toLowerCase() === (t ?? '').toLowerCase()) ?? 'Trace'; });
+  const [traceMode,setTraceMode]=useState(()=>new URLSearchParams(location.search).get('mode')?.toLowerCase()==='graph'?'graph':'trace');
+  const [graphScope,setGraphScope]=useState(()=>new URLSearchParams(location.search).get('scope')?.toLowerCase()==='project'?'project':'current');
+  const [noteGraphAvailable,setNoteGraphAvailable]=useState(false);
   const [project, setProject] = useState('sample-project');
   const [repos, setRepos] = useState(DEMO_SYNC);
   useEffect(() => {
-    fetch('/api/v1/projects').then((r) => (r.ok ? r.json() : Promise.reject())).then((d) => setRepos((d.projects ?? []).map((p) => ({ project: p.name, files: p.files, indexed: p.files, status: p.stale ? 'stale' : 'up to date', last: p.days_since_sync === 0 ? 'today' : `${p.days_since_sync} days ago`, days_since_sync: p.days_since_sync })))).catch(() => {});
+    fetch('/api/v1/projects').then((r) => (r.ok ? r.json() : Promise.reject())).then((d) => { setNoteGraphAvailable(d.capabilities?.note_graph===true); setRepos((d.projects ?? []).map((p) => ({ project: p.name, files: p.files, indexed: p.files, status: p.stale ? 'stale' : 'up to date', last: p.days_since_sync === 0 ? 'today' : `${p.days_since_sync} days ago`, days_since_sync: p.days_since_sync }))); }).catch(() => {});
   }, []);
   const repoDeleted = (name) => setRepos((rs) => {
     const left = rs.filter((r) => r.project !== name);
@@ -301,29 +311,32 @@ export default function App() {
   }, []);
   const loadTrace = () => {
     // no ?project=: ask the backend which repos exist and open the first one; the demo only shows when unreachable
+    const requestEpoch = traceRequestEpoch.current;
     const first = params.p ? Promise.resolve(params.p) : fetch('/api/v1/projects').then((r) => (r.ok ? r.json() : Promise.reject())).then((d) => (d.projects ?? [])[0]?.name).catch(() => null);
     first.then((p0) => {
-    if (!p0) return;
+    if (!p0 || !isTraceRequestCurrent(traceRequestEpoch, requestEpoch)) return;
     setProject(p0);
     setLoading(true);
     setError('');
     fetch(`/api/v1/trace?project=${encodeURIComponent(p0)}&symbol=${encodeURIComponent(params.symbol ?? '')}&depth=${Math.min(depth, 3)}`)
       .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`backend answered ${r.status}`))))
-      .then((t) => { setFull(t); setRootId(t.nodes[0]?.id); setLive(true); })
-      .catch((e) => { setLive(false); setError(e instanceof TypeError ? 'backend unreachable' : e.message); })
-      .finally(() => setLoading(false));
+      .then((t) => { if (!isTraceRequestCurrent(traceRequestEpoch, requestEpoch)) return; setFull(t); setRootId(t.nodes[0]?.id); setLive(true); })
+      .catch((e) => { if (isTraceRequestCurrent(traceRequestEpoch, requestEpoch)) { setLive(false); setError(e instanceof TypeError ? 'backend unreachable' : e.message); } })
+      .finally(() => { if (isTraceRequestCurrent(traceRequestEpoch, requestEpoch)) setLoading(false); });
     });
   };
   const switchProject = (name) => {
+    clearTraceSnapshot(traceSnapshotRef, traceRequestEpoch);
     setProject(name);
     if (!live) return;
+    const requestEpoch = traceRequestEpoch.current;
     setLoading(true);
     setError('');
     fetch(`/api/v1/trace?project=${encodeURIComponent(name)}&symbol=&depth=${Math.min(depth, 3)}`)
       .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`${name}: backend answered ${r.status}`))))
-      .then((t) => { setFull(t); setRootId(t.nodes[0]?.id); })
-      .catch((e) => setError(e.message))
-      .finally(() => setLoading(false));
+      .then((t) => { if (!isTraceRequestCurrent(traceRequestEpoch, requestEpoch)) return; setFull(t); setRootId(t.nodes[0]?.id); })
+      .catch((e) => { if (isTraceRequestCurrent(traceRequestEpoch, requestEpoch)) setError(e.message); })
+      .finally(() => { if (isTraceRequestCurrent(traceRequestEpoch, requestEpoch)) setLoading(false); });
   };
   useEffect(loadTrace, []); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -332,10 +345,11 @@ export default function App() {
   const root = full.nodes.find((n) => n.id === rootId) ?? full.nodes[0] ?? { id: '', name: '(none)', file: '', kind: '', lane: '' };
   useEffect(() => {
     if (!live || !root.id) return;
+    const requestEpoch = traceRequestEpoch.current;
     const t = setTimeout(() => {
       fetch(`/api/v1/trace?project=${encodeURIComponent(project)}&symbol=${encodeURIComponent(root.id)}&depth=${Math.min(depth, 3)}`)
         .then((r) => (r.ok ? r.json() : null))
-        .then((t) => { if (t) setFull(t); })
+        .then((t) => { if (t && isTraceRequestCurrent(traceRequestEpoch, requestEpoch)) setFull(t); })
         .catch(() => {});
     }, 250);
     return () => clearTimeout(t);
@@ -345,7 +359,8 @@ export default function App() {
   // Fetch the next ring around the frontier nodes currently inside the viewport (max 40 per phase).
   const loadFrontier = () => {
     const rf = rfRef.current;
-    if (!live || depth < 4 || !rf || busy.current) return;
+    if (!live || depth < 4 || !rf || busy.current || traceSnapshotRef.current) return;
+    const requestEpoch = traceRequestEpoch.current;
     const level = 3 + extra.rings;
     if (level >= depth) return;
     const dist = new Map([[root.id, 0]]);
@@ -375,6 +390,7 @@ export default function App() {
     fetch(`/api/v1/expand?project=${encodeURIComponent(project)}&ids=${encodeURIComponent(ids.join(','))}&dir=${dir}&limit=60`)
       .then((r) => (r.ok ? r.json() : null))
       .then((t) => {
+        if (!isTraceRequestCurrent(traceRequestEpoch, requestEpoch)) return;
         setExtra((e) => {
           const expanded = [...e.expanded, ...ids];
           const left = ring.filter((id) => !expanded.includes(id)).length;
@@ -413,6 +429,27 @@ export default function App() {
   };
   const { nodes, edges } = useMemo(() => build(trace, selected, selEdge), [trace, selected, selEdge]);
   const clearSel = () => { setSelected(null); setSelEdge(null); };
+  const freezeTraceSnapshot = () => {
+    if (!live) return;
+    captureTraceSnapshot(traceSnapshotRef, traceRequestEpoch, { baseFull, extra });
+  };
+  const restoreTraceSnapshot = () => {
+    const snapshot = takeTraceSnapshot(traceSnapshotRef, traceRequestEpoch);
+    if (!snapshot) return;
+    setFull(snapshot.baseFull);
+    setExtra(snapshot.extra);
+  };
+  const setWorkspaceMode=(mode,scope=graphScope)=>{
+    if (mode === 'graph' && traceMode !== 'graph') freezeTraceSnapshot();
+    if (mode !== 'graph' && traceMode === 'graph') restoreTraceSnapshot();
+    setTraceMode(mode);setGraphScope(scope);
+    const q=new URLSearchParams(location.search);q.set('tab','Trace');q.set('mode',mode==='graph'?'Graph':'Trace');q.set('scope',scope==='project'?'project':'current');if(project)q.set('project',project);
+    history.replaceState(null,'',`${location.pathname}?${q.toString()}`);
+  };
+  const openLinkedCodeTrace=(symbol)=>{
+    if(!symbol?.qualified_name)return;
+    setRootId(symbol.qualified_name);clearSel();setTab('Trace');setWorkspaceMode('trace','current');
+  };
   const pick = (id) => { setRootId(id); clearSel(); setSearch(''); setTab('Trace'); };
   useEffect(() => {
     const onKey = (e) => { if (e.key === 'Escape') { setSelected(null); setSelEdge(null); } };
@@ -471,13 +508,21 @@ export default function App() {
           <button className="icon" onClick={() => setBannerOff(true)} aria-label="Dismiss">Dismiss</button>
         </div>
       )}
-      {tab === 'Trace' && full.nodes.length === 0 ? (
+      {tab==='Trace'&&<div className="workspace-switch" role="group" aria-label="Trace workspace mode">
+        <button className={traceMode==='trace'?'on':''} aria-pressed={traceMode==='trace'} onClick={()=>setWorkspaceMode('trace')}>Trace</button>
+        <button className={traceMode==='graph'?'on':''} aria-pressed={traceMode==='graph'} onClick={()=>setWorkspaceMode('graph')}>Graph</button>
+        {traceMode==='graph'&&<span className="workspace-scope" role="group" aria-label="Graph scope">
+          <button className={graphScope==='current'?'on':''} aria-pressed={graphScope==='current'} onClick={()=>setWorkspaceMode('graph','current')}>Current trace</button>
+          <button className={graphScope==='project'?'on':''} aria-pressed={graphScope==='project'} onClick={()=>setWorkspaceMode('graph','project')}>Whole project</button>
+        </span>}
+      </div>}
+      {tab === 'Trace' && traceMode==='trace' && full.nodes.length === 0 ? (
         <div className="empty" role="status">
           <b>No trace to show</b>
           <span>{live ? `“${params.symbol}” has no callers or callees in ${project}.` : 'This project has no indexed symbols yet.'}</span>
           <span className="hint">Index it with <code>index_repository</code> or start synaptree-client, then reload.</span>
         </div>
-      ) : tab === 'Trace' ? (
+      ) : tab === 'Trace' && traceMode==='trace' ? (
         <>
           <div className="toolbar">
             <span>Symbol <b>{root.name}</b></span>
@@ -523,7 +568,7 @@ export default function App() {
             onlyRenderVisibleElements={trace.nodes.length > 40}
             nodes={nodes} edges={edges} nodeTypes={nodeTypes} edgeTypes={edgeTypes}
             onNodeClick={(_, n) => { if (n.type === 'card') { setSelEdge(null); setSelected((s) => (s === n.id ? null : n.id)); } }}
-            onEdgeClick={(_, e) => { setSelected(null); setSelEdge((s) => (s === +e.id.slice(1) ? null : +e.id.slice(1))); }}
+            onEdgeClick={(_, e) => { const key=e.data.key;setSelected(null);setSelEdge((s)=>(s===key?null:key)); }}
             onNodeDoubleClick={(_, n) => n.type === 'card' && pick(n.id)}
             onKeyDown={(e) => {
               const el = e.target.closest?.('.react-flow__node-card');
@@ -553,7 +598,11 @@ export default function App() {
             onPick={(id) => { setSelEdge(null); setSelected(id); }} />
           </div>
         </>
-      ) : tab === 'Graph' ? <GraphTab trace={full} laneColor={LANE_COLOR} edgeColor={EDGE_COLOR} Swatch={Swatch} />
+      ) : tab==='Trace'&&traceMode==='graph' ? <>
+          <div style={{display:graphScope==='current'?'contents':'none'}}><TraceGraph trace={trace} selected={selected} selEdge={selEdge} onSelectNode={(id)=>{setSelEdge(null);setSelected(id);}} onSelectEdge={(key)=>{setSelected(null);setSelEdge(key);}} onReroot={(id)=>{setRootId(id);clearSel();}} project={project} theme={theme}/></div>
+          <div style={{display:graphScope==='project'?'contents':'none'}}><NoteGraph project={project} available={noteGraphAvailable} enabled={graphScope==='project'} onOpenCodeTrace={openLinkedCodeTrace}/></div>
+        </>
+        : tab === 'Table' ? <GraphTab trace={full} laneColor={LANE_COLOR} edgeColor={EDGE_COLOR} Swatch={Swatch} />
         : tab === 'Architecture' ? <ArchitectureTab project={project} />
         : tab === 'ERD' ? <ErdTab />
         : tab === 'Query' ? <QueryTab project={project} />

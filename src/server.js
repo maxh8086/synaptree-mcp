@@ -42,7 +42,19 @@ export function createApp(ctx) {
   const readyRead = (project, work) => ctx.db.withReadyIndex
     ? ctx.db.withReadyIndex({ user_id: ctx.tenant.user_id, repo_name: project }, work) : work();
 
-  api.get('/projects', tool('list_projects'));
+  api.get('/projects', wrap(async (r) => {
+    const result=await runTool(ctx,'list_projects',{...r.query});
+    return { ...result, capabilities:{ ...(result.capabilities ?? {}), note_graph:true } };
+  }));
+  api.get('/note-graph', wrap(async (r) => {
+    const q=r.query;
+    if (!q.project) throw Object.assign(new Error('project is required'),{status:400,extra:{code:'project_required'}});
+    return runTool(ctx,'note_graph',{
+      project:q.project, action:q.action, group:q.group, query:q.query, id:q.id, origin:q.origin,
+      include_archived:q.include_archived==='true', limit:q.limit===undefined?undefined:num(q.limit), cursor:q.cursor,
+      outgoing_cursor:q.outgoing_cursor, backlinks_cursor:q.backlinks_cursor,
+    });
+  }));
   api.get('/graph', wrap(async (r) => {
     const { project, depth, qualified_name } = r.query;
     if (qualified_name) return runTool(ctx, 'trace_path', { project, qualified_name, depth: num(depth) ?? 2 });
@@ -79,7 +91,7 @@ export function createApp(ctx) {
         });
         const ids = nodes.map((n) => n.id);
         const rows = await ctx.db.run(
-          'MATCH (a:CodeNode {user_id:$u, repo_name:$r})-[e]->(b:CodeNode {user_id:$u, repo_name:$r}) WHERE a.qualified_name IN $ids AND b.qualified_name IN $ids AND type(e) IN $types RETURN a.qualified_name AS from, b.qualified_name AS to, type(e) AS type, coalesce(e.inferred,false) AS inferred LIMIT 1000',
+          'MATCH (a:CodeNode {user_id:$u, repo_name:$r})-[e]->(b:CodeNode {user_id:$u, repo_name:$r}) WHERE a.qualified_name IN $ids AND b.qualified_name IN $ids AND type(e) IN $types RETURN a.qualified_name AS from, b.qualified_name AS to, type(e) AS type, toString(id(e)) AS server_id, coalesce(e.inferred,false) AS inferred LIMIT 1000',
           { u, r: project, ids, types: FLOW_EDGES });
         return { nodes, edges: rows };
     });
@@ -105,7 +117,7 @@ export function createApp(ctx) {
       const nodes = found.map((n) => ({ id: n.qn, name: n.name, file: n.file ?? '', kind: kindOf(n.labels), lane: laneOf(n.file ?? ''), inferred: n.inferred === true }));
       const all = [...new Set([...ids, ...nodes.map((n) => n.id)])];
       const edges = await ctx.db.run(
-        'MATCH (a:CodeNode {user_id:$u, repo_name:$r})-[e]->(b:CodeNode {user_id:$u, repo_name:$r}) WHERE a.qualified_name IN $all AND b.qualified_name IN $all AND type(e) IN $types RETURN a.qualified_name AS from, b.qualified_name AS to, type(e) AS type, coalesce(e.inferred,false) AS inferred LIMIT 1000',
+        'MATCH (a:CodeNode {user_id:$u, repo_name:$r})-[e]->(b:CodeNode {user_id:$u, repo_name:$r}) WHERE a.qualified_name IN $all AND b.qualified_name IN $all AND type(e) IN $types RETURN a.qualified_name AS from, b.qualified_name AS to, type(e) AS type, toString(id(e)) AS server_id, coalesce(e.inferred,false) AS inferred LIMIT 1000',
         { u, r: project, all, types: FLOW_EDGES });
       return { nodes, edges };
     });

@@ -1,0 +1,1 @@
+export const traceEdgeKey=(edge)=>String(edge.server_id??edge.id??JSON.stringify([edge.from,edge.to,edge.type,edge.source_location?.file??'',edge.source_location?.line??'',edge.source_location?.column??'']));
