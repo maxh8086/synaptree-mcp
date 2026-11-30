@@ -589,14 +589,36 @@ export function buildTools() {
       });
     }, C.renderQueryGraph);
 
-  add('get_architecture', 'Overview: counts by label and edge type, languages, top folders.', { project },
+  add('get_architecture', 'Overview: counts by label and edge type, languages, top folders, and bounded trusted CALLS hotspots.', { project },
     async (ctx, a) => {
       const p = { u: ctx.tenant.user_id, r: a.project };
       return readyGraphRead(ctx, a.project, async () => {
         const labels = await ctx.db.run(`MATCH (n:${ROOT_LABEL} {user_id:$u, repo_name:$r}) UNWIND labels(n) AS l WITH l WHERE l <> '${ROOT_LABEL}' RETURN l AS label, count(*) AS count ORDER BY count DESC`, p);
         const edges = await ctx.db.run(`MATCH (a:${ROOT_LABEL} {user_id:$u, repo_name:$r})-[e]->() RETURN type(e) AS type, count(e) AS count ORDER BY count DESC`, p);
         const langs = await ctx.db.run(`MATCH (f:File {user_id:$u, repo_name:$r}) RETURN f.language AS language, count(*) AS files ORDER BY files DESC`, p);
-        return { labels, edges, languages: langs };
+        const fanIn = await ctx.db.run(`
+          MATCH (caller:${ROOT_LABEL} {user_id:$u, repo_name:$r})-[e:CALLS]->(target:${ROOT_LABEL} {user_id:$u, repo_name:$r})
+          WHERE (caller.file_path IS NULL OR NOT (caller.file_path =~ $testPath))
+            AND (target.file_path IS NULL OR NOT (target.file_path =~ $testPath))
+          WITH target, count(DISTINCT caller.qualified_name) AS callers
+          RETURN target.qualified_name AS qualified_name, target.name AS name, target.file_path AS file,
+                 target.start_line AS line, callers AS count
+          ORDER BY count DESC, qualified_name ASC LIMIT $hotspotLimit`,
+        { ...p, testPath: TEST_PATH, hotspotLimit: 10 });
+        const fanOut = await ctx.db.run(`
+          MATCH (caller:${ROOT_LABEL} {user_id:$u, repo_name:$r})-[e:CALLS]->(callee:${ROOT_LABEL} {user_id:$u, repo_name:$r})
+          WHERE (caller.file_path IS NULL OR NOT (caller.file_path =~ $testPath))
+            AND (callee.file_path IS NULL OR NOT (callee.file_path =~ $testPath))
+          WITH caller, count(DISTINCT callee.qualified_name) AS callees
+          RETURN caller.qualified_name AS qualified_name, caller.name AS name, caller.file_path AS file,
+                 caller.start_line AS line, callees AS count
+          ORDER BY count DESC, qualified_name ASC LIMIT $hotspotLimit`,
+        { ...p, testPath: TEST_PATH, hotspotLimit: 10 });
+        const hotspots = [
+          ...fanIn.map((row) => ({ ...row, direction: 'in', callers: row.count })),
+          ...fanOut.map((row) => ({ ...row, direction: 'out', callees: row.count })),
+        ];
+        return { labels, edges, languages: langs, hotspots };
       });
     });
 

@@ -23,7 +23,7 @@ const DEMO_ARCH = {
     { name: 'models', symbols: 50, dependsOn: [] },
   ],
   entrypoints: [{ name: 'main', file: 'src/server.js' }, { name: 'POST /orders', file: 'src/api/orders.js' }],
-  hotspots: [{ name: 'getConnection', file: 'src/db/pool.js', callers: 31 }, { name: 'validate', file: 'src/service/validate.js', callers: 22 }, { name: 'logger.info', file: 'src/log.js', callers: 19 }],
+  hotspots: [{ name: 'getConnection', file: 'src/db/pool.js', callers: 31, direction: 'in' }, { name: 'validate', file: 'src/service/validate.js', callers: 22, direction: 'in' }, { name: 'dispatch', file: 'src/service/dispatch.js', callees: 12, direction: 'out' }],
   adrs: [{ id: 'ADR-001', title: 'Use Neo4j as the graph store' }],
 };
 
@@ -92,6 +92,8 @@ export function ArchitectureTab({ project }) {
   const [live, setLive] = useState(false);
   const [sv, setSv] = useState(DEMO_SAVINGS);
   const [svLive, setSvLive] = useState(false);
+  const fanIn = a.hotspots.filter((h) => h.direction !== 'out');
+  const fanOut = a.hotspots.filter((h) => h.direction === 'out');
   useEffect(() => {
     api(`/architecture?project=${encodeURIComponent(project)}`).then((d) => { setA(normalizeArch(d)); setLive(true); }).catch(() => { setA(DEMO_ARCH); setLive(false); });
     api('/usage').then((d) => { if (d.savings) { setSv(d.savings); setSvLive(true); } else throw new Error('none'); }).catch(() => { setSv(DEMO_SAVINGS); setSvLive(false); });
@@ -121,8 +123,14 @@ export function ArchitectureTab({ project }) {
           {a.entrypoints.map((e) => <div className="row" key={e.name}><span>{e.name}</span><span className="muted">{e.file}</span></div>)}
         </div>
         <div className="panel">
-          <h4>Hotspots (most callers)</h4>
-          {a.hotspots.map((h) => <div className="row" key={h.name}><span>{h.name}<br /><small className="muted">{h.file}</small></span><b>{h.callers}</b></div>)}
+          <h4>Fan-in (distinct callers)</h4>
+          {fanIn.map((h) => <div className="row" key={h.qualified_name || h.name}><span>{h.name}<br /><small className="muted">{h.file}{h.line ? `:${h.line}` : ''}</small>{h.qualified_name && <><br /><small className="muted">{h.qualified_name}</small></>}</span><b>{h.callers ?? h.count ?? 0}</b></div>)}
+          {fanIn.length === 0 && <small className="muted">No caller hotspots.</small>}
+        </div>
+        <div className="panel">
+          <h4>Fan-out (distinct callees)</h4>
+          {fanOut.map((h) => <div className="row" key={h.qualified_name || h.name}><span>{h.name}<br /><small className="muted">{h.file}{h.line ? `:${h.line}` : ''}</small>{h.qualified_name && <><br /><small className="muted">{h.qualified_name}</small></>}</span><b>{h.callees ?? h.count ?? 0}</b></div>)}
+          {fanOut.length === 0 && <small className="muted">No callee hotspots.</small>}
         </div>
         <div className="panel">
           <h4>Architecture decisions</h4>

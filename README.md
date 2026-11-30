@@ -183,7 +183,7 @@ Start the server and open <http://localhost:8787/ui/>. Light and dark themes are
 - **Trace:** a call graph (React + xyflow). Edges animate only for the selected
   node, so the rest stays still. Depth 1-5, SVG (grouped layers) and CSV export, reset button.
 - **Architecture:** counts, languages, layers, entrypoints, hotspots and ADRs, plus a **Tokens saved**
-  card (today's estimated saving, calls, files-avoided/replies-sent bars and a by-tool table; demo data until an agent has made MCP calls).
+  card (today's estimated saving, calls, files-avoided/replies-sent bars and a by-tool table; demo data until an agent has made MCP calls). Fan-in and fan-out rankings count distinct trusted callers or callees, exclude test files, and show each symbol's file and line.
 - **ERD:** pick a saved connection and its stored schema loads from the index. **Sync up** reads the
   database (read-only), **Generate** uses a *local* LLM to infer relationships and group tables
   (grayed out with a tooltip until a local LLM is configured). Every result is saved to the index
