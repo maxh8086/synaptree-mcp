@@ -149,7 +149,8 @@ async function traceRows(ctx, p, qn, { direction = 'both', depth = 2, edge_types
      WHERE $tests OR m.file_path IS NULL OR NOT (m.file_path =~ $testPath)
       WITH m, min(length(path)) AS hops, collect(path) AS paths
       RETURN m.qualified_name AS qualified_name, m.name AS name, labels(m) AS labels, m.file_path AS file_path, m.start_line AS start_line, m.end_line AS end_line, hops,
-             any(p IN paths WHERE any(e IN relationships(p) WHERE coalesce(e.inferred,false) OR type(e) = 'CALL_REFERENCE')) AS inferred
+             any(p IN paths WHERE any(e IN relationships(p) WHERE coalesce(e.inferred,false) OR type(e) = 'CALL_REFERENCE')) AS inferred,
+             reduce(acc = [], p IN paths | acc + [e IN relationships(p) | {type:type(e), line:e.line, provenance:coalesce(e.provenance, CASE WHEN coalesce(e.ambiguous,false) THEN 'ambiguous' WHEN coalesce(e.inferred,false) OR type(e) = 'CALL_REFERENCE' THEN 'inferred' WHEN type(e) IN ['CALLS','USAGE','USES_TYPE','IMPLEMENTS','INHERITS'] THEN 'resolved' ELSE 'extracted' END), call_trust:CASE WHEN type(e) = 'CALLS' THEN 'trusted' ELSE 'untrusted' END}]) AS edge_evidence
      ORDER BY hops, name LIMIT 200`,
     { u: ctx.tenant.user_id, r: p, q: qn, tests: !!include_tests, testPath: TEST_PATH });
 }
@@ -175,7 +176,7 @@ async function directedPath(ctx, p, sourceQn, targetQn, { depth = 2, include_tes
     const endpoint = endpointRows.find((n) => n.qualified_name === sourceQn);
     const isTest = endpoint?.file_path && new RegExp(TEST_PATH.replace(/^\(\?i\)/, ''), 'i').test(endpoint.file_path);
     if (!include_tests && isTest) return { status: 'no_path', source: sourceQn, target: targetQn, hops: null, max_hops: d, path: [] };
-    return { status: 'zero_hop', source: sourceQn, target: targetQn, hops: 0, path: endpoint ? [endpoint] : [] };
+    return { status: 'zero_hop', source: sourceQn, target: targetQn, hops: 0, path: endpoint ? [endpoint] : [], path_edges: [] };
   }
 
   const query =
@@ -186,9 +187,10 @@ async function directedPath(ctx, p, sourceQn, targetQn, { depth = 2, include_tes
        AND all(n IN nodes(path) WHERE n.file_path IS NULL OR NOT (n.file_path =~ $testPath) OR $tests)
      WITH path ORDER BY length(path) LIMIT 1
      RETURN length(path) AS hops,
-       [n IN nodes(path) | {qualified_name:n.qualified_name, name:n.name, file_path:n.file_path, start_line:n.start_line, end_line:n.end_line}] AS path`;
+       [n IN nodes(path) | {qualified_name:n.qualified_name, name:n.name, file_path:n.file_path, start_line:n.start_line, end_line:n.end_line}] AS path,
+       [e IN relationships(path) | {from:startNode(e).qualified_name, to:endNode(e).qualified_name, type:type(e), line:e.line, provenance:coalesce(e.provenance, CASE WHEN coalesce(e.ambiguous,false) THEN 'ambiguous' WHEN coalesce(e.inferred,false) OR type(e) = 'CALL_REFERENCE' THEN 'inferred' ELSE 'resolved' END), call_trust:'trusted'}] AS path_edges`;
   const rows = await ctx.db.run(query, { ...params, tests: !!include_tests, testPath: TEST_PATH });
-  if (rows.length) return { status: 'ok', source: sourceQn, target: targetQn, hops: Number(rows[0].hops), path: rows[0].path ?? [] };
+  if (rows.length) return { status: 'ok', source: sourceQn, target: targetQn, hops: Number(rows[0].hops), path: rows[0].path ?? [], path_edges: rows[0].path_edges ?? [] };
   if (d < 5) {
     const farther = await ctx.db.run(
       `MATCH (s:${ROOT_LABEL} {user_id:$u, repo_name:$r, qualified_name:$source})

@@ -106,6 +106,18 @@ test('trace_path default edge types include CALL_REFERENCE', async () => {
   const { ctx, calls } = makeCtx();
   await runTool(ctx, 'trace_path', { project: 'p', qualified_name: 'p.src.a.f', direction: 'in' });
   assert.match(calls.at(-1).cy, /\[r:[A-Z_|]*CALL_REFERENCE[A-Z_|]*\*/);
+  assert.match(calls.at(-1).cy, /edge_evidence/);
+  assert.match(calls.at(-1).cy, /call_trust:CASE WHEN type\(e\) = 'CALLS' THEN 'trusted'/);
+});
+
+test('trace_path reports provenance separately from call trust', async () => {
+  const { ctx } = makeCtx();
+  ctx.db.run = async (cy) => cy.includes('edge_evidence') ? [{
+    qualified_name: 'p.src.caller', name: 'caller', labels: ['Function'], file_path: 'src/caller.js', hops: 1,
+    edge_evidence: [{ type: 'CALLS', line: 4, provenance: 'resolved', call_trust: 'trusted' }],
+  }] : [];
+  const reply = await runTool(ctx, 'trace_path', { project: 'p', qualified_name: 'p.src.target', direction: 'in' });
+  assert.deepEqual(reply.nodes[0].edge_evidence, [{ type: 'CALLS', line: 4, provenance: 'resolved', call_trust: 'trusted' }]);
 });
 
 test('trace_path excludes test files unless include_tests', async () => {

@@ -208,6 +208,13 @@ function Inspector({ trace, selected, selEdge, onClose, onPick, onReroot, projec
       <div className="ins-stats">
         {stats.map(([k, v]) => <div key={k}><b>{v}</b><span>{k}</span></div>)}
       </div>
+      {edge && <>
+        <div className="ins-sec">Evidence</div>
+        <div className="ins-tags" aria-label="Edge evidence">
+          <span>{edge.provenance ?? 'extracted'}</span>
+          <span>Call trust: {edge.call_trust ?? 'unavailable'}</span>
+        </div>
+      </>}
       <div className="ins-sec">Edge types</div>
       <div className="ins-tags">
         {kinds.map(([t, c]) => <span key={t} style={{ '--t': EDGE_COLOR[t] ?? '#b0b6c3' }}>{t} ×{c}</span>)}

@@ -38,8 +38,8 @@ test('disk code, merged call lines, uncertain file caller and hidden tests', asy
   await fs.writeFile(path.join(root, 'a.js'), '  pick();  \n');
   const run = fixture({ root, edges: [edge('a.js', 'use', [3, 1], true), edge('a.js', 'use', [2]),
     { ...edge('b.js', 'other', null, true), is_file: true }, edge('tests/x.js', 'check', null)] });
-  assert.equal(await run('pick'), 'main.js:1-2 p.pick\nfunction pick() {\n}\ncallers 2 (+1 in tests)\na.js:1,2,3 use: pick();\nb.js:4 b.js?');
-  assert.match(await run('p.pick', true), /callers 3\n[\s\S]*tests\/x.js:4 check$/);
+  assert.equal(await run('pick'), 'main.js:1-2 p.pick\nfunction pick() {\n}\ncallers 2 (+1 in tests)\na.js:1,2,3 use: pick(); [evidence: ambiguous,extracted; call trust: untrusted]\nb.js:4 b.js? [evidence: ambiguous; call trust: untrusted]');
+  assert.match(await run('p.pick', true), /callers 3\n[\s\S]*tests\/x.js:4 check \[evidence: extracted; call trust: untrusted\]$/);
 });
 
 test('reports each cut and counts all callers and same-name definitions', async () => {
@@ -87,7 +87,7 @@ test('outside paths use stored code and omit caller text', async t => {
   await fs.writeFile(path.join(dir, 'outside.js'), 'private');
   const file_path = '../outside.js';
   const run = fixture({ root, defs: [{ ...def, file_path }], edges: [edge(file_path, 'use', [1])] });
-  assert.equal(await run('pick'), '../outside.js:1-2 p.pick\nstored\ncallers 1\n../outside.js:1 use');
+  assert.equal(await run('pick'), '../outside.js:1-2 p.pick\nstored\ncallers 1\n../outside.js:1 use [evidence: extracted; call trust: untrusted]');
 });
 
 test('inferred references are labeled separately and do not count as definite callers', async () => {

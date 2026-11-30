@@ -1,6 +1,7 @@
 import neo4j from 'neo4j-driver';
 import crypto from 'node:crypto';
 import { ROOT_LABEL, INDEX_NAMES, EMBEDDING_DIMS, NODE_LABELS, REFS_VERSION, RELINK_TYPES, currentRefs, MANIFEST_LABEL, assertLabel, assertEdge } from './constants.js';
+import { provenanceOf } from './edge-evidence.js';
 import { AST_LABEL, SEMANTIC_LABEL } from './constants.js';
 import { initGraphRagSchema } from './graphrag-schema.js';
 import { initNoteSchema } from './note-store.js';
@@ -176,9 +177,9 @@ export class Db {
           `UNWIND $rows AS row
            MATCH (a:${ROOT_LABEL} {user_id:$u, repo_name:$r, qualified_name:row.from})
            MATCH (b:${ROOT_LABEL} {user_id:$u, repo_name:$r, qualified_name:row.to})
-            MERGE (a)-[e:${type}]->(b) SET e.line = row.line, e.lines = row.lines, e.ambiguous = row.ambiguous, e.inferred = row.inferred
+            MERGE (a)-[e:${type}]->(b) SET e.line = row.line, e.lines = row.lines, e.ambiguous = row.ambiguous, e.inferred = row.inferred, e.provenance = row.provenance
            FOREACH (_ IN CASE WHEN row.observed THEN [1] ELSE [] END | SET e.observed = true)`,
-          { u: t.user_id, r: t.repo_name, rows: part.map((e) => ({ from: e.from, to: e.to, line: e.line ?? null, lines: e.lines ?? null, observed: e.observed === true, ambiguous: e.ambiguous ?? false, inferred: e.inferred === true })) });
+          { u: t.user_id, r: t.repo_name, rows: part.map((e) => ({ from: e.from, to: e.to, line: e.line ?? null, lines: e.lines ?? null, observed: e.observed === true, ambiguous: e.ambiguous ?? false, inferred: e.inferred === true, provenance: provenanceOf(e) })) });
       }
     }
   }
@@ -271,7 +272,8 @@ export class Db {
       await tx.run(`UNWIND $edges AS row
         MATCH (a:${ROOT_LABEL} {user_id:$u, repo_name:$r, qualified_name:row.from})
         MATCH (b:${ROOT_LABEL} {user_id:$u, repo_name:$r, qualified_name:row.to})
-        MERGE (a)-[e:CALLS]->(b) ON CREATE SET e.observed = true`, { ...params(t), edges });
+        MERGE (a)-[e:CALLS]->(b) ON CREATE SET e.observed = true
+        SET e.provenance = coalesce(e.provenance, 'resolved')`, { ...params(t), edges });
       await tx.run(`MATCH ${STATE} SET s.revision = coalesce(s.revision,0) + 1`, params(t));
       return true;
     }); } finally { await session.close(); }
@@ -395,7 +397,7 @@ export class Db {
         const paths = files.filter((f) => currentRefs(f.refs)).map((f) => f.file_path);
         await tx.run(`UNWIND $paths AS path MATCH (n:${ROOT_LABEL} {user_id:$u, repo_name:$r, file_path:path})
           MATCH (n)-[e:${RELINK_TYPES.join('|')}]->()
-          FOREACH (_ IN CASE WHEN coalesce(e.observed,false) THEN [1] ELSE [] END | REMOVE e.line, e.lines, e.ambiguous, e.inferred)
+          FOREACH (_ IN CASE WHEN coalesce(e.observed,false) THEN [1] ELSE [] END | REMOVE e.line, e.lines, e.ambiguous, e.inferred SET e.provenance = 'resolved')
           FOREACH (_ IN CASE WHEN coalesce(e.observed,false) THEN [] ELSE [1] END | DELETE e)`, { ...p, paths });
         await this._writeEdges(tx, t, edges);
         await tx.run(`MATCH ${STATE} SET s.linked_seq = $seq`, { ...p, seq: row.get('seq') });

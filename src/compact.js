@@ -84,6 +84,11 @@ export function renderTrace(out) {
         end_line: n.end_line,
       }))));
     }
+    if (Array.isArray(out.path_edges) && out.path_edges.length) {
+      lines.push('edge evidence', tsv(out.path_edges.map((e) => ({
+        from: e.from, to: e.to, type: e.type, line: e.line, provenance: e.provenance, call_trust: e.call_trust,
+      }))));
+    }
     return lines.join('\n');
   }
   return tsv(
@@ -93,6 +98,7 @@ export function renderTrace(out) {
       labels: n.labels,
       file_path: n.file_path,
       start_line: n.start_line,
+      ...(n.edge_evidence ? { edge_evidence: n.edge_evidence } : {}),
     })),
   );
 }
@@ -146,12 +152,14 @@ export function renderLocate(o) {
     if (o.stored_cut) lines.push('# stored copy cut at 8192 characters');
     lines.push(`callers ${o.caller_count}` + (o.hidden ? ` (+${o.hidden} in tests)` : ''));
     for (const c of o.callers) {
-      lines.push(`${c.file_path}:${c.lines.join(',') || c.start_line} ${c.name}${c.ambiguous ? '?' : ''}` + (c.text ? ': ' + c.text : ''));
+      lines.push(`${c.file_path}:${c.lines.join(',') || c.start_line} ${c.name}${c.ambiguous ? '?' : ''}` + (c.text ? ': ' + c.text : '') +
+        ` [evidence: ${(c.provenance ?? []).join(',') || 'extracted'}; call trust: ${(c.call_trust ?? []).join(',') || 'untrusted'}]`);
     }
     if (o.caller_count > o.callers.length) lines.push(`# +${o.caller_count - o.callers.length} more callers`);
     if (o.candidate_callers?.length) {
       lines.push(`inferred candidates ${o.candidate_caller_count}`);
-      for (const c of o.candidate_callers) lines.push(`${c.file_path}:${c.lines.join(',') || c.start_line} ${c.name}?` + (c.text ? ': ' + c.text : ''));
+      for (const c of o.candidate_callers) lines.push(`${c.file_path}:${c.lines.join(',') || c.start_line} ${c.name}?` + (c.text ? ': ' + c.text : '') +
+        ` [evidence: ${(c.provenance ?? []).join(',') || 'inferred'}; call trust: ${(c.call_trust ?? []).join(',') || 'untrusted'}]`);
       if (o.candidate_caller_count > o.candidate_callers.length) lines.push(`# +${o.candidate_caller_count - o.candidate_callers.length} more inferred candidates`);
     }
     if (o.definitions > 3) lines.push(`# callers may be incomplete: ${o.definitions} definitions share this name; check search_code`);

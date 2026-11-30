@@ -5,6 +5,7 @@ import { HttpError, meta, refreshIndex } from './refresh.js';
 import { walk } from './indexer.js';
 import { langForFile } from './langs.js';
 import { git } from './git.js';
+import { provenanceOf, callTrustOf } from './edge-evidence.js';
 
 const testFile = /(^|.*\/)(tests?|__tests__|spec)\/.*|.*\.(test|spec)\.[a-z]+$/i;
 export const TEST_PATH = '(?i)' + testFile.source.replaceAll('\\/', '/');
@@ -67,15 +68,17 @@ async function callers(ctx, args, includeTests, read) {
     `MATCH (n:${ROOT_LABEL} {${scope}, qualified_name:$q})<-[e:CALLS|CALL_REFERENCE|USAGE]-(c:${ROOT_LABEL} {${scope}})
       WHERE ${symbols}
       RETURN c.qualified_name AS qualified_name, c.name AS name, c.file_path AS file_path, c.start_line AS start_line,
-             c:File AS is_file, type(e) AS edge_type, e.lines AS lines, e.line AS line, e.ambiguous AS ambiguous, e.inferred AS inferred`, args);
+             c:File AS is_file, type(e) AS edge_type, e.lines AS lines, e.line AS line, e.ambiguous AS ambiguous, e.inferred AS inferred, e.provenance AS provenance`, args);
   const grouped = new Map();
   for (const r of rows) {
     const key = r.qualified_name;
     if (!grouped.has(key)) grouped.set(key, { name: r.is_file ? path.posix.basename(r.file_path) : r.name,
-      file_path: r.file_path, start_line: r.start_line ?? 1, lines: new Set(), ambiguous: true, inferred: false });
+      file_path: r.file_path, start_line: r.start_line ?? 1, lines: new Set(), provenance: new Set(), call_trust: new Set(), ambiguous: true, inferred: false });
     const row = grouped.get(key);
     row.ambiguous &&= r.ambiguous === true;
     row.inferred ||= r.inferred === true || ['CALL_REFERENCE', 'USAGE'].includes(r.edge_type);
+    row.provenance.add(provenanceOf({ type: r.edge_type, inferred: r.inferred, ambiguous: r.ambiguous, provenance: r.provenance }));
+    row.call_trust.add(callTrustOf(r.edge_type, true));
     for (const line of r.lines?.length ? r.lines : [r.line]) if (line > 0) row.lines.add(line);
   }
   const visible = [];
@@ -84,6 +87,8 @@ async function callers(ctx, args, includeTests, read) {
   for (const row of grouped.values()) {
     if (!includeTests && testFile.test(row.file_path)) { hidden++; continue; }
     row.lines = [...row.lines].sort((a, b) => a - b);
+    row.provenance = [...row.provenance].sort();
+    row.call_trust = [...row.call_trust].sort();
     (row.inferred ? candidates : visible).push(row);
   }
   const first = r => r.lines[0] ?? r.start_line;

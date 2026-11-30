@@ -172,7 +172,7 @@ export function buildFile(project, filePath, extraction, { lang = '', source = n
   const pending = (extraction.refs ?? []).map((r) => ({
     ...r, fromQn: r.from >= 0 ? symQn[r.from] : fileQn, filePath: rel,
   }));
-  return { fileQn, nodes, edges, pending, imports: extraction.imports ?? [], filePath: rel };
+  return { fileQn, nodes, edges: edges.map((edge) => ({ ...edge, provenance: 'extracted' })), pending, imports: extraction.imports ?? [], filePath: rel };
 }
 
 // Candidate lookup by simple name. `rows` are {qualified_name,label,name,file_path,owner?}.
@@ -227,19 +227,19 @@ export function linkRefs(pending, index, { trustedReceivers = new Set() } = {}) 
     if (cands.length > 1) {
       const candidateType = r.kind === 'call' && receiverState === 'parsed' ? 'CALL_REFERENCE' : 'USAGE';
       cands.slice(0, MAX_AMBIGUOUS).forEach((c) => push(candidateType, r.fromQn, c.qualified_name, r.line,
-        { ambiguous: true, ...(candidateType === 'CALL_REFERENCE' ? { inferred: true } : {}) }));
+        { provenance: 'ambiguous', ambiguous: true, ...(candidateType === 'CALL_REFERENCE' ? { inferred: true } : {}) }));
       continue;
     }
     const c = cands[0];
     if (r.kind === 'call') {
       if (receiverState === 'absent' || r.recv === 'this' || r.recv === 'self' || proven) {
-        push('CALLS', r.fromQn, c.qualified_name, r.line);
+        push('CALLS', r.fromQn, c.qualified_name, r.line, { provenance: 'resolved' });
       } else {
-        push('CALL_REFERENCE', r.fromQn, c.qualified_name, r.line, { inferred: true });
+        push('CALL_REFERENCE', r.fromQn, c.qualified_name, r.line, { provenance: 'inferred', inferred: true });
       }
     }
-    else if (r.kind === 'heritage') push(r.rel === 'IMPLEMENTS' ? 'IMPLEMENTS' : 'INHERITS', r.fromQn, c.qualified_name, r.line);
-    else push('USES_TYPE', r.fromQn, c.qualified_name, r.line);
+    else if (r.kind === 'heritage') push(r.rel === 'IMPLEMENTS' ? 'IMPLEMENTS' : 'INHERITS', r.fromQn, c.qualified_name, r.line, { provenance: 'resolved' });
+    else push('USES_TYPE', r.fromQn, c.qualified_name, r.line, { provenance: 'resolved' });
   }
   return dedupe(edges);
 }
