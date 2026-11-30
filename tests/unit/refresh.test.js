@@ -45,6 +45,56 @@ test('refresh uses the stored root and updates last_sync', async (t) => {
   assert.equal(saved.index_sha, null);
 });
 
+test('refresh removes the last document when the registered root is successfully empty', async (t) => {
+  const { dir, ctx } = fixture(t), root = path.join(dir, 'repo'), files = new Map();
+  fs.mkdirSync(root);
+  fs.writeFileSync(path.join(root, 'only.md'), '# Only\nbody');
+  ctx.db.fileHashes = async () => new Map([...files].map(([rel, nodes]) => [rel, nodes.find((n) => n.label === 'File').sha256]));
+  ctx.db.documentVersions = async () => new Map([...files].flatMap(([rel, nodes]) => {
+    const version = nodes.find((n) => n.label === 'File').document_extraction_version;
+    return version ? [[rel, version]] : [];
+  }));
+  ctx.db.staleRefs = async () => new Set();
+  ctx.db.replaceFile = async (_t, rel, nodes) => files.set(rel, nodes);
+  ctx.db.deleteFile = async (_t, rel) => files.delete(rel);
+  ctx.db.relink = async () => null;
+  setMeta(ctx, 'proj', { root });
+  const indexed = await refreshIndex(ctx, 'proj');
+  assert.equal(indexed.indexed, 1);
+  fs.rmSync(path.join(root, 'only.md'));
+  const removed = await refreshIndex(ctx, 'proj');
+  assert.equal(removed.removed, 1);
+  assert.equal(files.size, 0);
+});
+
+test('refused refresh of a different empty root preserves registration for the next implicit refresh', async (t) => {
+  const { dir, ctx } = fixture(t), registered = path.join(dir, 'registered'), unrelated = path.join(dir, 'unrelated');
+  fs.mkdirSync(registered); fs.mkdirSync(unrelated);
+  fs.writeFileSync(path.join(registered, 'only.md'), '# Only\nbody');
+  const files = new Map();
+  ctx.db.fileHashes = async () => new Map([...files].map(([rel, nodes]) => [rel, nodes.find((n) => n.label === 'File').sha256]));
+  ctx.db.documentVersions = async () => new Map([...files].flatMap(([rel, nodes]) => {
+    const version = nodes.find((n) => n.label === 'File').document_extraction_version;
+    return version ? [[rel, version]] : [];
+  }));
+  ctx.db.staleRefs = async () => new Set();
+  ctx.db.replaceFile = async (_t, rel, nodes) => files.set(rel, nodes);
+  ctx.db.deleteFile = async (_t, rel) => files.delete(rel);
+  ctx.db.relink = async () => null;
+  setMeta(ctx, 'proj', { root: registered });
+  await refreshIndex(ctx, 'proj');
+  const before = meta(ctx, 'proj');
+  const refused = await refreshIndex(ctx, 'proj', { root: unrelated });
+  assert.ok(refused.not_removed);
+  assert.equal(meta(ctx, 'proj').root, registered);
+  assert.equal(meta(ctx, 'proj').last_sync, before.last_sync);
+  assert.equal(meta(ctx, 'proj').index_sha, before.index_sha);
+  const implicit = await refreshIndex(ctx, 'proj');
+  assert.equal(implicit.removed, 0);
+  assert.equal(files.has('only.md'), true);
+  assert.equal(meta(ctx, 'proj').root, registered);
+});
+
 test('index_repository requires root_path for an unknown project', async (t) => {
   const { ctx } = fixture(t);
   await assert.rejects(runTool(ctx, 'index_repository', { project: 'unknown' }), {

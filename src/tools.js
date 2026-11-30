@@ -2,8 +2,8 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { z } from 'zod';
-import { ROOT_LABEL, NODE_LABELS, EDGE_TYPES, PRODUCED_EDGE_TYPES, assertEdge } from './constants.js';
-import { sha256, walk } from './indexer.js';
+import { ROOT_LABEL, NODE_LABELS, EDGE_TYPES, PRODUCED_EDGE_TYPES, DEFAULT_IGNORE_DIRS, assertEdge } from './constants.js';
+import { sha256, walk, readPdfFile } from './indexer.js';
 import { HttpError, headSha, meta, pkey, refreshIndex, setMeta } from './refresh.js';
 import { langForFile } from './langs.js';
 import * as C from './compact.js';
@@ -25,6 +25,8 @@ import { locate, readLines, searchText, TEST_PATH } from './locate.js';
 import { git } from './git.js';
 import { runCompletionGate, utilDirExists } from './scan-gate.js';
 import { checkChanges } from './check-changes.js';
+import { documentScope, documentTokenDigests } from './document.js';
+import { documentSearchResponse, formatDocumentHit, validateDocumentQuery } from './document-search.js';
 import { getAuthoredNote, getAuthoredNoteSequence, importNotes, listAuthoredNotesForProjection, saveNote, searchAuthoredNotePage, setNoteState } from './note-store.js';
 import { getEligibleLegacyNote, listEligibleLegacyNotes, legacyNoteExcerpt } from './note-legacy.js';
 import { buildNoteProjection, decodeNoteCursor, encodeNoteCursor, listRepositoryNotes, resolveNotePage } from './note-projection.js';
@@ -688,15 +690,54 @@ export function buildTools() {
         const rows = a.query
           ? await ctx.db.run(
             `CALL db.index.fulltext.queryNodes('code_fulltext_idx', $q) YIELD node AS n, score
-             WHERE n.user_id=$u AND n.repo_name=$r ${a.label ? `AND n:${a.label}` : ''}
+             WHERE n.user_id=$u AND n.repo_name=$r AND coalesce(n.document_only,false)=false ${a.label ? `AND n:${a.label}` : ''}
              RETURN n.qualified_name AS qualified_name, n.name AS name, labels(n) AS labels, n.file_path AS file_path, n.start_line AS start_line, score ORDER BY score DESC SKIP toInteger($off) LIMIT toInteger($lim)`,
             { q: a.query.replace(/[+\-&|!(){}[\]^"~*?:\\/]/g, ' ').trim() + '*', u: ctx.tenant.user_id, r: a.project, lim, off })
           : await ctx.db.run(
-            `MATCH (n:${ROOT_LABEL}${lbl} {user_id:$u, repo_name:$r}) RETURN n.qualified_name AS qualified_name, n.name AS name, labels(n) AS labels, n.file_path AS file_path, n.start_line AS start_line ORDER BY n.qualified_name SKIP toInteger($off) LIMIT toInteger($lim)`,
+            `MATCH (n:${ROOT_LABEL}${lbl} {user_id:$u, repo_name:$r}) WHERE coalesce(n.document_only,false)=false RETURN n.qualified_name AS qualified_name, n.name AS name, labels(n) AS labels, n.file_path AS file_path, n.start_line AS start_line ORDER BY n.qualified_name SKIP toInteger($off) LIMIT toInteger($lim)`,
             { u: ctx.tenant.user_id, r: a.project, lim, off });
         return { results: rows, offset: off, limit: lim, has_more: rows.length === lim };
       });
     }, C.renderSearchGraph);
+
+  const documentQuerySchema = z.string().superRefine((value, issue) => {
+    if (!validateDocumentQuery(value)) issue.addIssue({ code: 'custom', message: 'query must have 1–200 code points and 1–10 Unicode letter/number tokens' });
+  });
+  add('search_documents', 'Search indexed Markdown sections and PDF text pages using exact Unicode tokens.',
+    { project, query: documentQuerySchema, limit: z.number().int().min(1).max(50).optional() },
+    async (ctx, a) => {
+      const parsed = validateDocumentQuery(a.query);
+      if (!parsed) throw new HttpError(400, 'invalid document query');
+      const limit = a.limit ?? 25;
+      const t = tenant(ctx, a.project);
+      try {
+        if (ctx.db.documentIndexReady && !(await ctx.db.documentIndexReady())) throw new HttpError(503, 'document index is unavailable', { code: 'index_unavailable' });
+        return await readyGraphRead(ctx, a.project, async () => {
+          const scope = documentScope(t.user_id, a.project);
+          const q = [scope, ...documentTokenDigests(parsed.query)].join(' AND ');
+          const params = { u: t.user_id, r: a.project, scope, q, fetch: limit + 1 };
+          const [rows, coverage, skips] = await Promise.all([
+            ctx.db.run(`CALL db.index.fulltext.queryNodes('document_fulltext_idx', $q) YIELD node AS n, score
+              WHERE n.user_id=$u AND n.repo_name=$r AND n:Resource AND n.document_scope=$scope
+                AND n.document_format IN ['markdown','pdf']
+              RETURN n.qualified_name AS qualified_name, n.file_path AS file_path, n.document_format AS document_format,
+                n.page AS page, n.start_line AS start_line, n.document_content AS document_content,
+                n.document_truncated AS document_truncated, score
+              ORDER BY score DESC, file_path ASC, coalesce(page,start_line) ASC, qualified_name ASC
+              LIMIT toInteger($fetch)`, params),
+            ctx.db.run(`MATCH (n:${ROOT_LABEL} {user_id:$u, repo_name:$r}) WHERE n:Resource AND n.document_scope=$scope
+              AND n.document_format='markdown' AND n.document_truncated=true RETURN count(n) AS count`, params),
+            ctx.db.run(`MATCH (f:File {user_id:$u, repo_name:$r}) WHERE f.document_status='skipped' RETURN count(f) AS count`, params),
+          ]);
+          const count = (value) => Number(value?.toNumber?.() ?? value ?? 0);
+          return documentSearchResponse({ rows: rows.map((row) => ({ hit: formatDocumentHit(row, parsed.tokens) })), limit,
+            truncated_sources: count(coverage[0]?.count), skipped_documents: count(skips[0]?.count) });
+        });
+      } catch (error) {
+        if (error instanceof HttpError) throw error;
+        throw new HttpError(503, 'document index is unavailable', { code: 'index_unavailable' });
+      }
+    }, C.renderSearchDocuments);
 
   add('locate', 'Use first: find a symbol, its code and its direct callers in one lookup.',
     { project, symbol: z.string().min(1), include_tests: z.boolean().default(false) }, locate, C.renderLocate);
@@ -714,6 +755,7 @@ export function buildTools() {
       return readyGraphRead(ctx, a.project, async () => {
         const n = await nodeByQn(ctx, a.project, a.qualified_name);
         if (!n) throw new HttpError(404, 'symbol not found');
+        if (n.document_only || String(n.file_path ?? '').toLowerCase().endsWith('.pdf')) throw new HttpError(400, 'This document content is searchable through search_documents');
         const root = meta(ctx, a.project).root;
         const disk = root && n.file_path ? await readLines(root, n.file_path, n.start_line ?? 1, n.end_line ?? (n.start_line ?? 1) + 60).catch(() => null) : null;
         const stored = n.source ?? '';
@@ -789,12 +831,13 @@ export function buildTools() {
       const known = await ctx.db.fileHashes(tenant(ctx, a.project));
       const seen = new Set();
       const added = [], modified = [];
-      for await (const full of walk(root)) {
+      for await (const full of walk(root, [...DEFAULT_IGNORE_DIRS, ...(ctx.cfg.ignore ?? [])], undefined, { includePdf: true })) {
         const rel = path.relative(root, full).split(path.sep).join('/');
         seen.add(rel);
         const h = known.get(rel);
-        if (h === undefined) { if (langForFile(rel)) added.push(rel); }
-        else if (sha256(await fs.readFile(full, 'utf8')) !== h) modified.push(rel);
+        const pdf = path.extname(rel).toLowerCase() === '.pdf';
+        if (h === undefined) { if (langForFile(rel) || pdf) added.push(rel); }
+        else if (pdf ? (await readPdfFile(full)).hash !== h : sha256(await fs.readFile(full, 'utf8')) !== h) modified.push(rel);
       }
       const removed = [...known.keys()].filter((k) => !seen.has(k));
       // Git-aware: working-tree changes per git (null when git or a repo is unavailable), plus index staleness by commit.
@@ -948,11 +991,17 @@ export function buildTools() {
   add('export_graph', 'Export the graph of a project (nodes, edges, annotations) as JSON for backup or transfer. Read-only; embeddings are omitted.', { project },
     async (ctx, a) => {
       const p = { u: ctx.tenant.user_id, r: a.project };
-      const nodes = await ctx.db.run(`MATCH (n:${ROOT_LABEL} {user_id:$u, repo_name:$r}) RETURN properties(n) AS p, labels(n) AS l`, p);
-      const edges = await ctx.db.run(`MATCH (a:${ROOT_LABEL} {user_id:$u, repo_name:$r})-[e]->(b:${ROOT_LABEL} {user_id:$u, repo_name:$r}) RETURN a.qualified_name AS \`from\`, b.qualified_name AS \`to\`, type(e) AS type, e.line AS line, e.lines AS lines, e.observed AS observed, e.ambiguous AS ambiguous`, p);
+      const nodes = await ctx.db.run(`MATCH (n:${ROOT_LABEL} {user_id:$u, repo_name:$r}) WHERE coalesce(n.document_only,false)=false RETURN properties(n) AS p, labels(n) AS l`, p);
+      const candidateEdges = await ctx.db.run(`MATCH (a:${ROOT_LABEL} {user_id:$u, repo_name:$r})-[e]->(b:${ROOT_LABEL} {user_id:$u, repo_name:$r})
+        WHERE coalesce(a.document_only,false)=false AND coalesce(b.document_only,false)=false
+        RETURN a.qualified_name AS \`from\`, b.qualified_name AS \`to\`, type(e) AS type, e.line AS line, e.lines AS lines, e.observed AS observed, e.ambiguous AS ambiguous`, p);
+      const exportedNames = new Set(nodes.map((x) => x.p.qualified_name));
+      const edges = candidateEdges.filter((e) => exportedNames.has(e.from) && exportedNames.has(e.to));
       return {
         format: 'synaptree-export/1', project: a.project,
-        nodes: nodes.map((x) => { const { user_id, repo_name, embedding, source, refs, ...rest } = x.p; return { ...rest, label: x.l.find((l) => NODE_LABELS.includes(l)) ?? 'Function' }; }),
+        nodes: nodes.map((x) => { const { user_id, repo_name, embedding, source, refs, document_content, document_terms, document_scope,
+          document_truncated, document_format, document_status, document_skip_reason, document_extraction_version, document_only, page, ...rest } = x.p;
+          return { ...rest, label: x.l.find((l) => NODE_LABELS.includes(l)) ?? 'Function' }; }),
         edges: edges.map((e) => ({ ...e, lines: e.lines?.map(Number) ?? null })), annotations: ctx.store.get('annotations', {})[pkey(ctx, a.project)] ?? {},
       };
     });
@@ -961,10 +1010,17 @@ export function buildTools() {
     { project, data: z.object({ format: z.literal('synaptree-export/1'), nodes: z.array(z.record(z.any())), edges: z.array(z.record(z.any())), annotations: z.record(z.string()).optional() }) },
     async (ctx, a) => {
       for (const n of a.data.nodes) if (!NODE_LABELS.includes(n.label) || typeof n.qualified_name !== 'string') throw new HttpError(400, 'invalid node in import');
-      for (const e of a.data.edges) assertEdge(e.type);
-      await ctx.db.importGraph(tenant(ctx, a.project), a.data.nodes, a.data.edges);
+      for (const e of a.data.edges) {
+        assertEdge(e.type);
+      }
+      const documentOnlyNames = new Set(a.data.nodes.filter((n) => n.document_only).map((n) => n.qualified_name));
+      const documentFields = new Set(['document_content', 'document_terms', 'document_scope', 'document_truncated',
+        'document_format', 'document_status', 'document_skip_reason', 'document_extraction_version', 'document_only', 'page']);
+      const nodes = a.data.nodes.filter((n) => !n.document_only).map((n) => Object.fromEntries(Object.entries(n).filter(([key]) => !documentFields.has(key))));
+      const edges = a.data.edges.filter((e) => !documentOnlyNames.has(e.from) && !documentOnlyNames.has(e.to));
+      await ctx.db.importGraph(tenant(ctx, a.project), nodes, edges);
       if (a.data.annotations) ctx.store.update('annotations', (all) => { all[pkey(ctx, a.project)] = { ...(all[pkey(ctx, a.project)] ?? {}), ...a.data.annotations }; return all; });
-      return { imported: { nodes: a.data.nodes.length, edges: a.data.edges.length, annotations: Object.keys(a.data.annotations ?? {}).length } };
+      return { imported: { nodes: nodes.length, edges: edges.length, annotations: Object.keys(a.data.annotations ?? {}).length } };
     });
 
   const flowContext = async (ctx, a) => {

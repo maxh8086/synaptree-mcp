@@ -25,7 +25,7 @@ async function symbolsOf(ctx, project, file, source) {
   try {
     const extraction = await extractSource(file, source, ctx.cfg?.grammarsDir);
     const built = buildFile(project, file, extraction ?? {}, { lang: langForFile(file)?.id ?? '', source, maxSource: Infinity });
-    return new Map(built.nodes.filter((n) => !NOT_SYMBOL.has(n.label)).map((n) => [n.qualified_name, n]));
+    return new Map(built.nodes.filter((n) => !NOT_SYMBOL.has(n.label) && !n.document_only).map((n) => [n.qualified_name, n]));
   } catch { return null; }
 }
 

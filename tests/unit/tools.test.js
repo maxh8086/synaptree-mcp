@@ -284,9 +284,9 @@ test('query_graph preserves public refs and hides stored File refs by value', as
 
 test('graph queries and exports omit private refs and preserve edge metadata', async () => {
   const {ctx} = makeCtx(), refs = JSON.stringify({ v: 1, pending: [], imports: [] });
-  const file = { qualified_name: 'p.a', refs }, edge = { type:'CALLS', from:'a', to:'b', line:1, lines:[1,5], observed:true };
+  const file = { qualified_name: 'p.a', refs }, edge = { type:'CALLS', from:'p.a', to:'p.b', line:1, lines:[1,5], observed:true };
   ctx.db.run = async (q) => {
-    if (q.includes('labels(n) AS l')) return [{ p:file, l:['File'] }];
+    if (q.includes('labels(n) AS l')) return [{ p:file, l:['File'] }, { p:{ qualified_name:'p.b' }, l:['Function'] }];
     if (q.includes('type(e) AS type')) {
       assert.match(q,/e.lines AS lines/); assert.match(q,/e.observed AS observed/);
       return [edge];
@@ -296,7 +296,7 @@ test('graph queries and exports omit private refs and preserve edge metadata', a
   const query = await runTool(ctx,'query_graph',{project:'p',cypher:'MATCH (f:File {user_id:$user_id}) RETURN f AS file, [properties(f)] AS props, f.refs AS alias'});
   assert.deepEqual(query.rows,[{file:{properties:{qualified_name:'p.a'}},props:[{qualified_name:'p.a'}],alias:null}]);
   const data = await runTool(ctx,'export_graph',{project:'p'});
-  assert.deepEqual(data.nodes,[{qualified_name:'p.a',label:'File'}]); assert.deepEqual(data.edges,[edge]);
+  assert.deepEqual(data.nodes,[{qualified_name:'p.a',label:'File'},{qualified_name:'p.b',label:'Function'}]); assert.deepEqual(data.edges,[edge]);
   let imported;
   ctx.db.importGraph = async (t,nodes,edges) => { imported = edges; };
   await runTool(ctx,'import_graph',{project:'p',data}); assert.deepEqual(imported,[edge]);

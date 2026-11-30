@@ -112,6 +112,18 @@ export function renderSearchCode(out) {
   return body;
 }
 
+export function renderSearchDocuments(out) {
+  return JSON.stringify({
+    results: out.results ?? [],
+    limit: out.limit,
+    has_more: !!out.has_more,
+    partial: !!out.partial,
+    truncated_sources: out.truncated_sources ?? 0,
+    skipped_documents: out.skipped_documents ?? 0,
+    truncated: !!out.truncated,
+  });
+}
+
 export function renderSnippet(out) {
   return `${out.file_path}:${out.start_line}-${out.end_line}\n${out.code}`;
 }
