@@ -13,6 +13,8 @@ test('legacy manifest is explicit, stable, and rejects paths outside memory',()=
     {id:'legacy:memory:.synaptree/memory/one.md',kind:'memory',source_id:'.synaptree/memory/one.md',reason:'approved note'},
   ]};
   assert.equal(validateLegacyManifest(valid),valid);
+  assert.equal(validateLegacyManifest({...valid,entries:[{...valid.entries[0],repo_path:'docs/adr/007.md'}]}).entries[0].repo_path,'docs/adr/007.md');
+  assert.throws(()=>validateLegacyManifest({...valid,entries:[{...valid.entries[0],repo_path:'../outside.md'}]}),/repo_path is only valid/);
   assert.throws(()=>validateLegacyManifest({...valid,entries:[{...valid.entries[1],source_id:'../outside.md'}]}),/under \.synaptree\/memory/);
   assert.throws(()=>validateLegacyManifest({...valid,entries:[valid.entries[0],valid.entries[0]]}),/unique legacy ID/);
 });

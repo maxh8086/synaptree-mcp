@@ -25,8 +25,9 @@ import { locate, readLines, searchText, TEST_PATH } from './locate.js';
 import { git } from './git.js';
 import { runCompletionGate, utilDirExists } from './scan-gate.js';
 import { checkChanges } from './check-changes.js';
-import { getAuthoredNote, importNotes, saveNote, searchAuthoredNotes, setNoteState } from './note-store.js';
+import { getAuthoredNote, getAuthoredNoteSequence, importNotes, listAuthoredNotesForProjection, saveNote, searchAuthoredNotePage, setNoteState } from './note-store.js';
 import { getEligibleLegacyNote, listEligibleLegacyNotes, legacyNoteExcerpt } from './note-legacy.js';
+import { buildNoteProjection, decodeNoteCursor, encodeNoteCursor, listRepositoryNotes, resolveNotePage } from './note-projection.js';
 
 const DAY = 86_400_000;
 const STALE_DAYS = 90;
@@ -245,42 +246,118 @@ export function buildTools() {
     throw new HttpError(409,`Legacy ${legacy.source.kind} notes are read only; update the source through ${workflow}.`,
       {code:'legacy_note_read_only',source_workflow:workflow,source_id:legacy.source.source_id});
   };
+  const rejectReadOnlyNoteWrite = async (ctx, projectName, id) => {
+    await rejectLegacyWrite(ctx,projectName,id);
+    if (id?.startsWith('repo:')) {
+      const source_id=id.slice('repo:'.length);
+      throw new HttpError(409,'Repository Markdown notes are read only; edit the source file in the repository.',
+        {code:'repository_note_read_only',source_workflow:'edit the source Markdown file',source_id});
+    }
+  };
+  const noteProjection = async (ctx, projectName) => {
+    const root = meta(ctx,projectName).root ?? null;
+    const [repository, authored] = await Promise.all([
+      listRepositoryNotes(root), listAuthoredNotesForProjection(ctx.db,tenant(ctx,projectName)),
+    ]);
+    let legacy=[]; const incomplete_sources=[...repository.incomplete_sources];
+    try { legacy=await listEligibleLegacyNotes(ctx,projectName,root); }
+    catch { incomplete_sources.push('legacy_sources_unavailable'); }
+    const projection = buildNoteProjection([...repository.notes,...legacy,...authored.notes]);
+    if (authored.truncated) incomplete_sources.push('authored_relationship_projection_capped');
+    projection.incomplete_sources=[...new Set(incomplete_sources)];
+    return projection;
+  };
   add('search_notes', 'Search eligible project notes and authored notes by a bounded text match.', {
-    project, query:z.string().max(1000).optional(), origin:z.enum(['all','authored','legacy']).optional(), include_archived:z.boolean().optional(),
+    project, query:z.string().max(1000).optional(), origin:z.enum(['all','repo','authored','legacy']).optional(), include_archived:z.boolean().optional(),
     limit:z.number().int().min(1).max(50).optional(), cursor:z.string().max(500).optional(),
   }, async (ctx,a) => {
-    const origin=a.origin ?? 'all'; const limit=a.limit ?? 20; const query=(a.query ?? '').toLowerCase();
-    const authored=origin==='legacy' ? { notes:[], next_cursor:null } : await searchAuthoredNotes(ctx.db,tenant(ctx,a.project),{
-      query:a.query ?? '', include_archived:a.include_archived, limit, cursor:a.cursor ? Buffer.from(a.cursor).toString('base64url') : '' });
-    let legacy=[];
-    if (origin!=='authored') {
-      const root=meta(ctx,a.project).root ?? null;
-      legacy=await listEligibleLegacyNotes(ctx,a.project,root);
-      legacy=legacy.filter(n=>n.id>(a.cursor ?? '') && (!query || `${n.title}\n${n.body}`.toLowerCase().includes(query)));
-    }
-    const all=[...authored.notes.map(n=>({...n, origin:'authored'})),...legacy.map(legacyNoteExcerpt)]
+    const origin=a.origin ?? 'all'; const limit=a.limit ?? 20; const query=(a.query ?? '').toLocaleLowerCase('en-US');
+    const root=meta(ctx,a.project).root ?? null;
+    const [repository,sequence]=await Promise.all([listRepositoryNotes(root),getAuthoredNoteSequence(ctx.db,tenant(ctx,a.project))]);
+    let legacy=[]; const incomplete_sources=[...repository.incomplete_sources];
+    try { legacy=await listEligibleLegacyNotes(ctx,a.project,root); } catch { incomplete_sources.push('legacy_sources_unavailable'); }
+    const staticProjection=buildNoteProjection([...repository.notes,...legacy]);
+    const generation=sha256(JSON.stringify([staticProjection.generation,sequence,incomplete_sources]));
+    const filters={ origin, include_archived:!!a.include_archived, query };
+    const cursor=decodeNoteCursor(a.cursor ?? '',{v:1,kind:'search',project:a.project,generation,...filters});
+    const after=cursor?.last_id ?? '';
+    const staticRows=staticProjection.notes.filter((n)=>n.id>after && (origin==='all'||n.origin===origin) &&
+      (a.include_archived || !n.archived) && (!query || `${n.title}\n${n.body}`.toLocaleLowerCase('en-US').includes(query)))
+      .map((n)=>({ id:n.id, title:n.title, origin:n.origin, revision:n.revision ?? null, archived:!!n.archived, excerpt:n.body.slice(0,240), source_path:n.source_path ?? null }));
+    const authored=origin==='repo'||origin==='legacy' ? {notes:[],has_more:false} : await searchAuthoredNotePage(ctx.db,tenant(ctx,a.project),
+      {query:a.query ?? '',include_archived:a.include_archived,after,limit:Math.min(50,limit+1)});
+    const all=[...staticRows,...authored.notes.filter((n)=>n.id>after).map((n)=>({id:n.id,title:n.title,origin:'authored',revision:n.revision,archived:n.archived,excerpt:n.body.slice(0,240),source_path:null}))]
       .sort((x,y)=>x.id < y.id ? -1 : x.id > y.id ? 1 : 0);
-    const page=all.slice(0,limit); const hasMore=all.length>limit || !!authored.next_cursor;
-    return { notes:page, next_cursor:hasMore && page.length ? page.at(-1).id : null,
-      scope:{ project:a.project, origin, archived:a.include_archived ? 'included':'excluded', match:query ? 'text':'all' } };
+    const page=all.slice(0,limit); const hasMore=all.length>limit || authored.has_more;
+    const sequenceAfter=await getAuthoredNoteSequence(ctx.db,tenant(ctx,a.project));
+    if (sequenceAfter!==sequence) incomplete_sources.push('authored_notes_changed_during_read');
+    return { notes:page, next_cursor:hasMore && page.length ? encodeNoteCursor({v:1,kind:'search',project:a.project,generation,...filters,last_id:page.at(-1).id}) : null,
+      scope:{ project:a.project, origin, archived:a.include_archived ? 'included':'excluded', match:query ? 'text':'all' },
+      freshness:incomplete_sources.length ? 'pending' : 'current', incomplete_sources:[...new Set(incomplete_sources)] };
   });
 
   add('get_note', 'Read one authored or explicitly eligible legacy note by stable project-scoped ID.', {
     project, id:z.string().min(1).max(500), include_body:z.boolean().optional(),
+    relationship_limit:z.number().int().min(1).max(50).optional(), outgoing_cursor:z.string().max(500).optional(), backlinks_cursor:z.string().max(500).optional(),
   }, async (ctx,a) => {
-    const t=tenant(ctx,a.project);
-    let note;
-    if (a.id.startsWith('legacy:')) note=await getEligibleLegacyNote(ctx,a.project,meta(ctx,a.project).root ?? null,a.id);
-    else note=await getAuthoredNote(ctx.db,t,a.id);
-    if (!a.include_body) return { ...legacyNoteExcerpt(note), project:a.project };
-    return { ...note, project:a.project };
+    let projection=await noteProjection(ctx,a.project);
+    let selected=projection.byId.get(a.id);
+    if (!a.id.startsWith('repo:') && !a.id.startsWith('legacy:') && (!selected || selected.origin==='authored')) {
+      const authoredId=a.id.startsWith('note:') ? a.id.slice(5) : a.id;
+      try {
+        const durable=await getAuthoredNote(ctx.db,tenant(ctx,a.project),authoredId);
+        if (!selected) {
+          const incomplete=projection.incomplete_sources ?? [];
+          projection=buildNoteProjection([...projection.notes,durable]);
+          projection.incomplete_sources=incomplete;
+        } else projection.byId.set(selected.id,{...selected,...durable});
+        selected=projection.byId.get(durable.id);
+      } catch (e) { if (e.status!==404) throw e; }
+    }
+    const read=resolveNotePage(projection,selected?.id ?? a.id,{project:a.project,limit:a.relationship_limit ?? 20,
+      outgoing_cursor:a.outgoing_cursor ?? '',backlinks_cursor:a.backlinks_cursor ?? ''});
+    if (!read) throw new HttpError(404,'note not found',{code:'note_not_found'});
+    const note=read.note;
+    const outgoing={...read.outgoing,items:read.outgoing.items.map((x)=>({...x}))};
+    const symbols=outgoing.items.filter((x)=>x.form==='symbol');
+    if (symbols.length && typeof ctx.db.withReadyIndex==='function' && typeof ctx.db.indexReadState==='function') {
+      try {
+        const refs=symbols.map((x)=>({qualified_name:x.qualified_name,file_path:x.file_path}));
+        const checked=await ctx.db.withReadyIndex(tenant(ctx,a.project),async()=>{
+          const state=await ctx.db.indexReadState(tenant(ctx,a.project));
+          if (state.readiness!=='ready') return {ready:false,rows:[]};
+          const rows=await ctx.db.run(`UNWIND $refs AS ref
+            MATCH (n:${ROOT_LABEL} {user_id:$u, repo_name:$p, qualified_name:ref.qualified_name, file_path:ref.file_path})
+            WHERE NOT n:File AND NOT n:Folder AND NOT n:Project
+            RETURN DISTINCT n.qualified_name AS qualified_name, n.file_path AS file_path, labels(n) AS labels`,
+          {u:ctx.tenant.user_id,p:a.project,refs});
+          return {ready:true,rows};
+        });
+        if (checked?.ready) {
+          const resolved=new Map(checked.rows.map((r)=>[`${r.get?.('qualified_name') ?? r.qualified_name}\0${r.get?.('file_path') ?? r.file_path}`,r]));
+          for (const link of symbols) {
+            const row=resolved.get(`${link.qualified_name}\0${link.file_path}`);
+            if (!row) { link.status='unresolved'; continue; }
+            link.status='resolved'; link.target_id=`symbol:${link.file_path}::${link.qualified_name}`;
+            link.symbol={qualified_name:link.qualified_name,file_path:link.file_path,labels:row.get?.('labels') ?? row.labels ?? []};
+          }
+        }
+      } catch { /* An unavailable or rebuilding code index leaves symbol intent pending. */ }
+    }
+    const result={ id:note.id, origin:note.origin, title:note.title, revision:note.revision ?? null, archived:!!note.archived,
+      source:note.source ?? (note.source_path ? { kind:'repository_markdown',source_path:note.source_path } : undefined),
+      ...(a.include_body ? { body:note.body } : { excerpt:note.body.slice(0,240) }),
+      ...(note.origin==='authored' ? { links:note.links ?? [], created_at:note.created_at, updated_at:note.updated_at } : {}),
+      outgoing:{...outgoing}, backlinks:read.backlinks, freshness:read.freshness,
+      incomplete_sources:projection.incomplete_sources, project:a.project };
+    return result;
   });
 
   add('save_note', 'Create or compare-and-set an authored project note while preserving typed link intent.', {
     project, id:z.string().min(1).max(300).optional(), expected_revision:z.number().int().min(1).optional(), request_key:z.string().min(1).max(200).optional(),
     title:z.string().min(1).max(300), body:z.string().min(1).max(65536), links:z.array(noteLink).max(50).optional(),
   }, async (ctx,a) => {
-    await rejectLegacyWrite(ctx,a.project,a.id);
+    await rejectReadOnlyNoteWrite(ctx,a.project,a.id);
     if (a.id === undefined && a.expected_revision !== undefined) throw new HttpError(400,'create cannot include expected_revision');
     if (a.id !== undefined && (a.request_key !== undefined || a.expected_revision === undefined)) throw new HttpError(400,'update requires expected_revision and cannot include request_key');
     if (a.id === undefined && a.request_key === undefined) throw new HttpError(400,'create requires request_key');
@@ -291,7 +368,7 @@ export function buildTools() {
   add('set_note_state', 'Archive or restore an authored note without deleting its history or stable ID.', {
     project, id:z.string().min(1).max(300), expected_revision:z.number().int().min(1), state:z.enum(['archive','restore']),
   }, async (ctx,a) => {
-    await rejectLegacyWrite(ctx,a.project,a.id);
+    await rejectReadOnlyNoteWrite(ctx,a.project,a.id);
     const note=await setNoteState(ctx.db,tenant(ctx,a.project),a);
     return { project:a.project, id:note.id, revision:note.revision, archived:note.archived };
   });

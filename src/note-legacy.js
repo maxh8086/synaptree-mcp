@@ -24,6 +24,10 @@ export function validateLegacyManifest(data) {
     if (e.kind === 'memory' && (e.source_id.includes('\\') || path.posix.isAbsolute(e.source_id) || e.source_id.split('/').includes('..') || !e.source_id.startsWith('.synaptree/memory/'))) {
       throw fail('memory source_id must be a repository relative path under .synaptree/memory');
     }
+    if (e.repo_path !== undefined && (e.kind !== 'adr' || typeof e.repo_path !== 'string' || !e.repo_path.startsWith('docs/') ||
+        e.repo_path.includes('\\') || path.posix.isAbsolute(e.repo_path) || e.repo_path.split('/').includes('..') || !/\.(?:md|markdown)$/i.test(e.repo_path))) {
+      throw fail('repo_path is only valid for an ADR alias to a tracked Markdown file under docs');
+    }
     const expected = e.kind === 'adr' ? `legacy:adr:${e.source_id}` : e.kind === 'guardrail' ? `legacy:guardrail:${e.source_id}` : `legacy:memory:${e.source_id}`;
     if (e.id !== expected) throw fail(`manifest ID must match its source: ${expected}`);
     ids.add(e.id);
@@ -77,7 +81,7 @@ export async function listEligibleLegacyNotes(ctx, project, root) {
       title=path.basename(e.source_id,'.md'); body=source; sourceRevision=digest(source); sourcePath=e.source_id;
     }
     if (Buffer.byteLength(String(body),'utf8')>LEGACY_BODY_MAX_BYTES) throw fail(`eligible ${e.kind} note exceeds ${LEGACY_BODY_MAX_BYTES} bytes`, 'legacy_source_too_large');
-    out.push({ id:e.id, origin:'legacy', title, body, revision:sourceRevision, archived:false, links:[], source:{ kind:e.kind, source_id:e.source_id, source_path:sourcePath,
+    out.push({ id:e.id, origin:'legacy', title, body, revision:sourceRevision, archived:false, links:[], source:{ kind:e.kind, source_id:e.source_id, source_path:sourcePath, repo_path:e.repo_path ?? null,
       manifest_revision:manifest.revision, eligibility_reason:e.reason, owner:manifest.owner } });
   }
   return out.sort((a,b)=>a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
