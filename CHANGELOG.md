@@ -4,6 +4,7 @@
 
 ### Added
 
+- Local indexing recognizes Zig and Objective-C through the shared Tree-sitter extractor. Dart remains unavailable with the current grammar ABI. See `docs/language-coverage-baseline.md` for the runtime inventory.
 - `ask_flow` now returns a bounded, tenant-scoped `synaptree-flow-evidence/1` package with stored edge direction and provenance, continuous paths, source references, explicit coverage and host-neutral grounding guidance. It does not invoke a model. The Trace inspector renders this evidence. The Chat tab directs users to select an indexed node first.
 - `get_architecture` now includes bounded, deterministically ordered fan-in and fan-out hotspots from distinct trusted `CALLS` symbols in a ready index. Test files are excluded, and each row includes its symbol and source location; the Architecture tab displays both rankings.
 - Graph edges now persist deterministic `provenance` (`extracted`, `resolved`, `inferred`, or `ambiguous`). Trace API, `trace_path`, and `locate` expose edge evidence separately from call trust; only `CALLS` in a ready index are trusted. Reference policy v3 rebuilds prior links with provenance.

@@ -222,6 +222,26 @@ export const LANGS = {
     commentTypes: ['comment', 'documentation_comment'],
     extendToSibling: 'function_body',
   },
+  zig: {
+    exts: ['.zig'], wasm: 'zig',
+    defs: {
+      variable_declaration: { kind: 'Class', ifChild: 'struct_declaration' },
+      function_declaration: 'Function',
+    },
+    calls: { call_expression: { callee: 'function' } },
+    importTypes: ['builtin_function'],
+    commentTypes: ['line_comment', 'doc_comment'],
+  },
+  objective_c: {
+    exts: ['.m', '.mm'], wasm: 'objc',
+    defs: {
+      class_interface: 'Interface', class_implementation: 'Class',
+      method_definition: 'Method',
+    },
+    calls: { message_expression: { name: 'method', recv: 'receiver' } },
+    importTypes: ['preproc_include'],
+    commentTypes: ['comment'],
+  },
   lua: {
     exts: ['.lua'], wasm: 'lua',
     defs: { function_declaration: 'Function' },
