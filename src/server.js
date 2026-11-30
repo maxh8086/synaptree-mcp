@@ -7,6 +7,7 @@ import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
 import { createMcpServer, runTool } from './mcp.js';
 import { applyChanges, indexFiles } from './indexer.js';
 import { setMeta } from './tools.js';
+import { provenanceOf, callTrustOf } from './edge-evidence.js';
 
 // Edges that describe runtime flow; structural edges (DEFINES, MEMBER_OF…) would only clutter a trace.
 const laneOf = (f = '') => (/auth|session|guard|middleware/i.test(f) ? 'CONTROL' : /db|repo|store|model|schema|cache/i.test(f) ? 'PERSISTENCE' : /log|metric|audit|trace/i.test(f) ? 'OBSERVABILITY' : 'ENTRYPOINT');
@@ -91,9 +92,9 @@ export function createApp(ctx) {
         });
         const ids = nodes.map((n) => n.id);
         const rows = await ctx.db.run(
-          'MATCH (a:CodeNode {user_id:$u, repo_name:$r})-[e]->(b:CodeNode {user_id:$u, repo_name:$r}) WHERE a.qualified_name IN $ids AND b.qualified_name IN $ids AND type(e) IN $types RETURN a.qualified_name AS from, b.qualified_name AS to, type(e) AS type, toString(id(e)) AS server_id, coalesce(e.inferred,false) AS inferred LIMIT 1000',
+          'MATCH (a:CodeNode {user_id:$u, repo_name:$r})-[e]->(b:CodeNode {user_id:$u, repo_name:$r}) WHERE a.qualified_name IN $ids AND b.qualified_name IN $ids AND type(e) IN $types RETURN a.qualified_name AS from, b.qualified_name AS to, type(e) AS type, toString(id(e)) AS server_id, coalesce(e.inferred,false) AS inferred, coalesce(e.ambiguous,false) AS ambiguous, e.provenance AS provenance, e.line AS line LIMIT 1000',
           { u, r: project, ids, types: FLOW_EDGES });
-        return { nodes, edges: rows };
+        return { nodes, edges: rows.map((edge) => ({ ...edge, provenance: provenanceOf(edge), call_trust: callTrustOf(edge.type, true) })) };
     });
   }));
   // One-hop frontier expansion for the UI's progressive depth 4-5 loading:
@@ -117,9 +118,9 @@ export function createApp(ctx) {
       const nodes = found.map((n) => ({ id: n.qn, name: n.name, file: n.file ?? '', kind: kindOf(n.labels), lane: laneOf(n.file ?? ''), inferred: n.inferred === true }));
       const all = [...new Set([...ids, ...nodes.map((n) => n.id)])];
       const edges = await ctx.db.run(
-        'MATCH (a:CodeNode {user_id:$u, repo_name:$r})-[e]->(b:CodeNode {user_id:$u, repo_name:$r}) WHERE a.qualified_name IN $all AND b.qualified_name IN $all AND type(e) IN $types RETURN a.qualified_name AS from, b.qualified_name AS to, type(e) AS type, toString(id(e)) AS server_id, coalesce(e.inferred,false) AS inferred LIMIT 1000',
+        'MATCH (a:CodeNode {user_id:$u, repo_name:$r})-[e]->(b:CodeNode {user_id:$u, repo_name:$r}) WHERE a.qualified_name IN $all AND b.qualified_name IN $all AND type(e) IN $types RETURN a.qualified_name AS from, b.qualified_name AS to, type(e) AS type, toString(id(e)) AS server_id, coalesce(e.inferred,false) AS inferred, coalesce(e.ambiguous,false) AS ambiguous, e.provenance AS provenance, e.line AS line LIMIT 1000',
         { u, r: project, all, types: FLOW_EDGES });
-      return { nodes, edges };
+      return { nodes, edges: edges.map((edge) => ({ ...edge, provenance: provenanceOf(edge), call_trust: callTrustOf(edge.type, true) })) };
     });
   }));
   api.post('/adr', tool('manage_adr'));

@@ -84,7 +84,7 @@ function buildLinks(files, names) {
     if (!refs) continue;
     edges.push(...linkRefs(refs.pending, index, { trustedReceivers }));
     for (const path of resolveImports(f.file_path, refs.imports, paths)) {
-      edges.push({ type: 'IMPORTS', from: f.qualified_name, to: paths.get(path) });
+      edges.push({ type: 'IMPORTS', from: f.qualified_name, to: paths.get(path), provenance: 'extracted' });
     }
   }
   return edges;

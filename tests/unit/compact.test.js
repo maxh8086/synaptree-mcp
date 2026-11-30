@@ -107,6 +107,13 @@ test('renderTrace: renders directed status and ordered path', () => {
   assert.equal(renderTrace({ status: 'hop_limit', hops: null, max_hops: 1, path: [] }), 'status\thop_limit\nmax_hops\t1');
 });
 
+test('renderTrace: renders evidence for directed path edges', () => {
+  const out = renderTrace({ status: 'ok', hops: 1, path: [{ qualified_name: 'a' }, { qualified_name: 'b' }],
+    path_edges: [{ from: 'a', to: 'b', type: 'CALLS', line: 4, provenance: 'resolved', call_trust: 'trusted' }] });
+  assert.match(out, /edge evidence\nfrom\tto\ttype\tline\tprovenance\tcall_trust/);
+  assert.match(out, /a\tb\tCALLS\t4\tresolved\ttrusted/);
+});
+
 test('renderSearchCode: no matches returns 0 matches', () => {
   assert.equal(renderSearchCode({ matches: [] }), '0 matches');
 });

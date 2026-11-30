@@ -577,8 +577,12 @@ replaced by an empty store. The retriable 503 codes are `lock_timeout`, `lock_lo
 Cross-file linking is **not** a full language server. The "Hybrid LST/LSP" pass is Tree-sitter
 definitions (Pass 1) plus a cross-file linker (Pass 2) that matches import paths and call
 expressions against a global symbol table; no live language servers are run. Calls that match exactly one target become `CALLS`; ambiguous
-ones are recorded as `USAGE`. Dynamic dispatch, reflection, macros and generated code can be
-missed or mislinked. Treat the graph as a fast, useful map rather than ground truth. Relationships
+ones are recorded as `USAGE`. Each stored edge also carries deterministic `provenance`: `extracted`
+for parser-observed structure and imports, `resolved` for a unique linker binding, `inferred` for a
+heuristic candidate, or `ambiguous` when multiple candidates remain. Trace API edges expose
+`provenance` and `call_trust` separately; only `CALLS` in a ready index are trusted. Dynamic
+dispatch, reflection, macros and generated code can be missed or mislinked. Treat the graph as a
+fast, useful map rather than ground truth. Relationships
 inferred by name or by a local LLM in an ERD are marked `inferred_name` / `inferred_llm`, not declared.
 
 Edge types: the linker and indexer currently produce `CONTAINS_FOLDER`, `CONTAINS_FILE`, `DEFINES`,

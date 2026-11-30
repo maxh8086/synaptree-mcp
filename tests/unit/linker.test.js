@@ -23,6 +23,7 @@ test('structure: folder/file/symbol nodes and DEFINES edges', async () => {
   assert.ok(qn.includes('proj.src.a.Foo.run'));
   assert.ok(f.edges.some((e) => e.type === 'DEFINES_METHOD' && e.to === 'proj.src.a.Foo.run'));
   assert.ok(f.edges.some((e) => e.type === 'CONTAINS_FILE'));
+  assert.ok(f.edges.every((e) => e.provenance === 'extracted'));
 });
 
 test('unique call resolves to CALLS; duplicate names become USAGE', async () => {
@@ -30,8 +31,9 @@ test('unique call resolves to CALLS; duplicate names become USAGE', async () => 
   const b = await ts('src/b.ts', 'function other() {}\n');
   const c = await ts('src/c.ts', 'function other() {}\n');
   const edges = linkRefs([...a.pending], indexOf(a, b, c));
-  assert.ok(edges.some((e) => e.type === 'CALLS' && e.to === 'proj.src.a.helper'));
+  assert.ok(edges.some((e) => e.type === 'CALLS' && e.to === 'proj.src.a.helper' && e.provenance === 'resolved'));
   assert.ok(edges.filter((e) => e.type === 'USAGE' && e.ambiguous).length === 2);
+  assert.ok(edges.filter((e) => e.ambiguous).every((e) => e.provenance === 'ambiguous'));
 });
 
 test('heritage and type references', async () => {
@@ -39,6 +41,7 @@ test('heritage and type references', async () => {
   const edges = linkRefs(a.pending, indexOf(a));
   assert.ok(edges.some((e) => e.type === 'INHERITS' && e.to === 'proj.src.a.Bar'));
   assert.ok(edges.some((e) => e.type === 'USES_TYPE' && e.to === 'proj.src.a.Baz'));
+  assert.ok(edges.filter((e) => ['INHERITS', 'USES_TYPE'].includes(e.type)).every((e) => e.provenance === 'resolved'));
 });
 
 test('relative imports resolve to indexed files only', () => {
@@ -55,7 +58,7 @@ test('receiver evidence separates bare, recognized candidates and opaque receive
   assert.deepEqual(testRefs.map((r) => r.receiverState), ['parsed', 'opaque', 'opaque']);
   const edges = linkRefs(f.pending, indexOf(f));
   assert.ok(edges.some((e) => e.type === 'CALLS' && e.to === 'proj.src.a.helper'));
-  assert.ok(edges.some((e) => e.type === 'CALL_REFERENCE' && e.to === 'proj.src.a.Regex.test' && e.inferred));
+  assert.ok(edges.some((e) => e.type === 'CALL_REFERENCE' && e.to === 'proj.src.a.Regex.test' && e.inferred && e.provenance === 'inferred'));
   assert.ok(!edges.some((e) => e.type === 'CALLS' && e.to === 'proj.src.a.Regex.test'));
   assert.equal(edges.filter((e) => e.to === 'proj.src.a.Regex.test' && e.type === 'CALL_REFERENCE').length, 1);
   const other = await ts('src/other.ts', 'class Other { test() {} }');
