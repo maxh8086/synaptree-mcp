@@ -52,6 +52,72 @@ test('query_graph requires tenant filter and passes tenant params', async () => 
   assert.deepEqual(calls.at(-1).params, { user_id: 'u1', repo_name: 'p' });
 });
 
+test('get_architecture returns bounded distinct trusted CALLS fan-in and fan-out hotspots', async () => {
+  const { ctx, calls } = makeCtx();
+  const callFixture = [
+    { caller: { qualified_name: 'p.src.a', name: 'a', file: 'src/a.js', line: 2 }, callee: { qualified_name: 'p.src.shared', name: 'shared', file: 'src/shared.js', line: 4 } },
+    { caller: { qualified_name: 'p.src.a', name: 'a', file: 'src/a.js', line: 2 }, callee: { qualified_name: 'p.src.shared', name: 'shared', file: 'src/shared.js', line: 4 } }, // second call site still counts once
+    { caller: { qualified_name: 'p.src.b', name: 'b', file: 'src/b.js', line: 3 }, callee: { qualified_name: 'p.src.shared', name: 'shared', file: 'src/shared.js', line: 4 } },
+    { caller: { qualified_name: 'p.src.c', name: 'c', file: 'src/c.js', line: 5 }, callee: { qualified_name: 'p.src.shared', name: 'shared', file: 'src/shared.js', line: 4 } },
+    { caller: { qualified_name: 'p.src.a', name: 'a', file: 'src/a.js', line: 2 }, callee: { qualified_name: 'p.src.solo', name: 'solo', file: 'src/solo.js', line: 9 } },
+    { caller: { qualified_name: 'p.tests.a', name: 'testA', file: 'tests/a.test.js', line: 1 }, callee: { qualified_name: 'p.src.shared', name: 'shared', file: 'src/shared.js', line: 4 } },
+    { caller: { qualified_name: 'p.src.a', name: 'a', file: 'src/a.js', line: 2 }, callee: { qualified_name: 'p.tests.helper', name: 'helper', file: 'tests/helper.js', line: 8 } },
+  ];
+  ctx.db.withReadyIndex = async (tenant, work) => {
+    calls.push({ ready: tenant });
+    return work();
+  };
+  ctx.db.run = async (cy, params) => {
+    calls.push({ cy, params });
+    if (cy.includes('AS callers') || cy.includes('AS callees')) {
+      const inbound = cy.includes('AS callers');
+      const groups = new Map();
+      for (const { caller, callee } of callFixture) {
+        if (/(?:^|[/\\])(?:__tests__|tests?)(?:[/\\])|\.(?:test|spec)\.[^.]+$/i.test(caller.file)) continue;
+        if (/(?:^|[/\\])(?:__tests__|tests?)(?:[/\\])|\.(?:test|spec)\.[^.]+$/i.test(callee.file)) continue;
+        const subject = inbound ? callee : caller;
+        const adjacent = inbound ? caller : callee;
+        if (!groups.has(subject.qualified_name)) groups.set(subject.qualified_name, { ...subject, adjacent: new Set() });
+        groups.get(subject.qualified_name).adjacent.add(adjacent.qualified_name);
+      }
+      return [...groups.values()]
+        .map(({ adjacent, ...node }) => ({ qualified_name: node.qualified_name, name: node.name, file: node.file, line: node.line, count: adjacent.size }))
+        .sort((a, b) => b.count - a.count || a.qualified_name.localeCompare(b.qualified_name))
+        .slice(0, params.hotspotLimit);
+    }
+    if (cy.includes('AS label')) return [{ label: 'Function', count: 4 }];
+    if (cy.includes('AS type')) return [{ type: 'CALLS', count: 5 }];
+    if (cy.includes('AS language')) return [{ language: 'javascript', files: 2 }];
+    return [];
+  };
+
+  const arch = await runTool(ctx, 'get_architecture', { project: 'p' });
+  assert.deepEqual(arch.hotspots, [
+    { qualified_name: 'p.src.shared', name: 'shared', file: 'src/shared.js', line: 4, count: 3, direction: 'in', callers: 3 },
+    { qualified_name: 'p.src.solo', name: 'solo', file: 'src/solo.js', line: 9, count: 1, direction: 'in', callers: 1 },
+    { qualified_name: 'p.src.a', name: 'a', file: 'src/a.js', line: 2, count: 2, direction: 'out', callees: 2 },
+    { qualified_name: 'p.src.b', name: 'b', file: 'src/b.js', line: 3, count: 1, direction: 'out', callees: 1 },
+    { qualified_name: 'p.src.c', name: 'c', file: 'src/c.js', line: 5, count: 1, direction: 'out', callees: 1 },
+  ]);
+  assert.deepEqual(calls[0], { ready: { user_id: 'u1', repo_name: 'p' } });
+  const fanIn = calls.find((c) => c.cy?.includes('AS callers'));
+  const fanOut = calls.find((c) => c.cy?.includes('AS callees'));
+  assert.match(fanIn.cy, /\[e:CALLS\]->/);
+  assert.match(fanIn.cy, /count\(DISTINCT caller\.qualified_name\)/);
+  assert.match(fanIn.cy, /ORDER BY count DESC, qualified_name ASC LIMIT \$hotspotLimit/);
+  assert.match(fanOut.cy, /\[e:CALLS\]->/);
+  assert.match(fanOut.cy, /count\(DISTINCT callee\.qualified_name\)/);
+  assert.match(fanOut.cy, /ORDER BY count DESC, qualified_name ASC LIMIT \$hotspotLimit/);
+  for (const query of [fanIn, fanOut]) {
+    assert.equal(query.params.hotspotLimit, 10);
+    assert.ok(query.params.testPath);
+    assert.match(query.cy, /caller\.file_path =~ \$testPath/);
+  }
+  assert.match(fanIn.cy, /target\.file_path =~ \$testPath/);
+  assert.match(fanOut.cy, /callee\.file_path =~ \$testPath/);
+  assert.equal(arch.languages[0].language, 'javascript');
+});
+
 test('delete_project: dry run, wrong name, wrong phrase, reuse all refuse', async () => {
   const { ctx, calls } = makeCtx();
   const dry = await runTool(ctx, 'delete_project', { project: 'p', dry_run: true });

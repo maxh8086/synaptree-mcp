@@ -4,6 +4,7 @@
 
 ### Added
 
+- `get_architecture` now includes bounded, deterministically ordered fan-in and fan-out hotspots from distinct trusted `CALLS` symbols in a ready index. Test files are excluded, and each row includes its symbol and source location; the Architecture tab displays both rankings.
 - Graph edges now persist deterministic `provenance` (`extracted`, `resolved`, `inferred`, or `ambiguous`). Trace API, `trace_path`, and `locate` expose edge evidence separately from call trust; only `CALLS` in a ready index are trusted. Reference policy v3 rebuilds prior links with provenance.
 - `trace_path` accepts an optional `target` for bounded directed shortest paths over trusted `CALLS` edges, with explicit outcomes for unknown or ambiguous endpoints, zero-hop identity, disconnected symbols, and routes beyond the hop limit. Existing one-symbol trace responses are unchanged.
 - Code graph call precision: v2 stored references distinguish absent, parsed and opaque receivers. Bare calls remain trusted; known receiver calls require binding evidence, unresolved parsed receivers remain labeled `CALL_REFERENCE` candidates, and opaque regex or chained receiver calls are not linked. The verified `ctx.llm.test()` call is trusted only after a bounded `cli.js` boot/object-field/`createApp(ctx)` proof tied to the sibling `llm.js` class.
