@@ -139,6 +139,29 @@ export async function getAuthoredNote(db, tenant, id) {
   return asNote(row);
 }
 
+export async function listAuthoredNotesForProjection(db, tenant, cap = 5000) {
+  const take = Math.max(1, Math.min(5000, Number(cap) || 5000));
+  const rows = await db.run(`MATCH (n:AuthoredNote {user_id:$u, repo_name:$p})
+    RETURN ${noteProps} ORDER BY n.note_id LIMIT toInteger($take)`, { ...scoped(tenant), take:take + 1 });
+  return { notes:rows.slice(0,take).map(asNote), truncated:rows.length > take };
+}
+
+export async function getAuthoredNoteSequence(db, tenant) {
+  const [row] = await db.run(`OPTIONAL MATCH (s:AuthoredNoteState {user_id:$u, repo_name:$p}) RETURN coalesce(s.sequence,0) AS sequence`, scoped(tenant));
+  return number(row?.get?.('sequence') ?? row?.sequence ?? 0);
+}
+
+export async function searchAuthoredNotePage(db, tenant, { query = '', include_archived = false, after = '', limit = 50 } = {}) {
+  if (typeof query !== 'string' || query.length > 1000 || typeof after !== 'string' || after.length > 500) throw bad('invalid note search scope');
+  const take=Math.max(1,Math.min(NOTE_LIMIT_MAX,Number(limit)||50));
+  const rows=await db.run(`MATCH (n:AuthoredNote {user_id:$u, repo_name:$p})
+    WHERE ($include_archived OR NOT n.archived) AND n.note_id > $after AND
+      ($q = '' OR toLower(n.title) CONTAINS toLower($q) OR toLower(n.body) CONTAINS toLower($q))
+    RETURN ${noteProps} ORDER BY n.note_id LIMIT toInteger($take)`,
+  { ...scoped(tenant), include_archived:!!include_archived, after, q:query, take:take+1 });
+  return { notes:rows.slice(0,take).map(asNote), has_more:rows.length>take };
+}
+
 export async function searchAuthoredNotes(db, tenant, { query = '', include_archived = false, limit = 20, cursor = '' } = {}) {
   const n = Math.min(NOTE_LIMIT_MAX, Math.max(1, Number(limit) || 20));
   if (typeof query !== 'string' || query.length > 1000) throw bad('query must be at most 1000 characters');

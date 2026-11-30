@@ -31,9 +31,11 @@ test('search_notes pages mixed origins in stable ID order and binds origin filte
     {id:'a-authored',title:'Alpha',body:'Authored alpha',revision:1,archived:false,links_json:'[]',created_at:1,updated_at:1},
     {id:'z-authored',title:'Zeta',body:'Authored zeta',revision:1,archived:false,links_json:'[]',created_at:1,updated_at:1},
   ];
-  const db={run:async(_query,p)=>{
+  let sequence=2;
+  const db={run:async(query,p={})=>{
+    if(query.includes('AuthoredNoteState')) return [{sequence}];
     const after=p.after||''; const filtered=rows.filter(n=>n.id>after && (!p.q || `${n.title}\n${n.body}`.toLowerCase().includes(p.q.toLowerCase())));
-    return filtered.sort((a,b)=>a.id.localeCompare(b.id)).slice(0,Number(p.take));
+    const take=Number(p.take); return filtered.sort((a,b)=>a.id.localeCompare(b.id)).slice(0,Number.isFinite(take)?take:filtered.length);
   }};
   const data={projects:{'u/p':{root}},adrs:{'u/p':{'ADR-1':{title:'Legacy',content:'Legacy decision body',updated:1}}}};
   const ctx={db,tenant:{user_id:'u'},store:{get:(key,def)=>data[key]??def}};
@@ -42,10 +44,12 @@ test('search_notes pages mixed origins in stable ID order and binds origin filte
   assert.deepEqual(first.notes.map(n=>n.id),['a-authored','legacy:adr:ADR-1']);
   assert.equal(first.notes[0].links,undefined);
   assert.equal(first.scope.origin,'all');
-  assert.equal(first.next_cursor,'legacy:adr:ADR-1');
+  assert.equal(JSON.parse(Buffer.from(first.next_cursor,'base64url').toString('utf8')).last_id,'legacy:adr:ADR-1');
   const second=await search(ctx,{project:'p',limit:2,cursor:first.next_cursor});
   assert.deepEqual(second.notes.map(n=>n.id),['z-authored']);
   assert.equal(second.next_cursor,null);
+  sequence++;
+  await assert.rejects(search(ctx,{project:'p',limit:2,cursor:first.next_cursor}),e=>e.status===409&&e.code==='cursor_expired');
   const legacy=await search(ctx,{project:'p',origin:'legacy',query:'legacy decision'});
   assert.deepEqual(legacy.notes.map(n=>n.id),['legacy:adr:ADR-1']);
   assert.equal(legacy.scope.origin,'legacy');
@@ -53,4 +57,8 @@ test('search_notes pages mixed origins in stable ID order and binds origin filte
     e=>e.status===409&&e.extra?.code==='legacy_note_read_only'&&e.extra?.source_workflow==='manage_adr');
   await assert.rejects(TOOLS.find(x=>x.name==='save_note').handler(ctx,{project:'p',id:'legacy:adr:ADR-1',expected_revision:1,title:'Changed',body:'Changed'}),
     e=>e.status===409&&e.extra?.code==='legacy_note_read_only');
+  await assert.rejects(TOOLS.find(x=>x.name==='save_note').handler(ctx,{project:'p',id:'repo:docs/adr/007.md',expected_revision:1,title:'Changed',body:'Changed'}),
+    e=>e.status===409&&e.extra?.code==='repository_note_read_only'&&e.extra?.source_workflow==='edit the source Markdown file');
+  await assert.rejects(TOOLS.find(x=>x.name==='set_note_state').handler(ctx,{project:'p',id:'repo:docs/adr/007.md',expected_revision:1,state:'archive'}),
+    e=>e.status===409&&e.extra?.code==='repository_note_read_only');
 });

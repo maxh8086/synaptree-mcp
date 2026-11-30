@@ -413,9 +413,9 @@ Authored notes live in separate Neo4j labels and are scoped by tenant and projec
 
 | Tool | Main arguments | Behavior |
 | --- | --- | --- |
-| `search_notes` | `project`, optional `query`, `origin` (`all`, `authored`, `legacy`), `include_archived`, `limit` (1–50), `cursor` | Bounded text matching in stable ID order; returns compact excerpts and a continuation cursor. Archived notes are excluded by default. |
-| `get_note` | `project`, stable `id`, optional `include_body` | Reads an authored note or an explicitly eligible legacy note. Authored archived notes remain readable by ID. |
-| `save_note` | Create: `project`, `request_key`, `title`, `body`, optional typed `links`. Update: `project`, `id`, `expected_revision`, `title`, `body`, optional `links` | Create is idempotent for the same request key and payload. Updates use compare-and-set revisions. Link intent may point to a note ID or a qualified code symbol plus repository-relative file path. |
+| `search_notes` | `project`, optional `query`, `origin` (`all`, `repo`, `authored`, `legacy`), `include_archived`, `limit` (1–50), `cursor` | Bounded text matching in stable ID order across tracked root `README.md`, Markdown under `docs/`, authored notes, and eligible legacy notes. Cursor is opaque and expires if its project/filter/source snapshot changes. Archived notes are excluded by default. |
+| `get_note` | `project`, stable `id`, optional `include_body`, `relationship_limit` (1–50), `outgoing_cursor`, `backlinks_cursor` | Reads a `repo:<path>`, authored, or eligible legacy note. Returns bounded outgoing links and backlinks with resolution status; relationship cursors expire when the projection changes. Authored archived notes remain readable by ID. |
+| `save_note` | Create: `project`, `request_key`, `title`, `body`, optional typed `links`. Update: `project`, `id`, `expected_revision`, `title`, `body`, optional `links` | Create is idempotent for the same request key and payload. Updates use compare-and-set revisions. Link intent may point to a note ID or a qualified code symbol plus repository-relative file path. Authored notes are writable; repository and legacy notes return `409` with the source workflow. |
 | `set_note_state` | `project`, `id`, `expected_revision`, `state` (`archive` or `restore`) | Changes archive state without deleting the note or its request-key mapping. |
 
 The version 1 portable backup is capped at 10 MiB and restores atomically without overwriting conflicts. Identical records and request keys are no-ops; conflicting records reject the full import. Use the canonical CLI:
@@ -426,6 +426,8 @@ synaptree-mcp notes import --project <project> --input <file.json>
 ```
 
 Legacy ADR JSON records, memory Markdown files, and effective `DECIDED` project guardrail decisions appear only when a project owner lists them in `.synaptree/eligible-notes.json`. These sources remain authoritative and are not migrated or modified. The manifest format, fixture, and provenance fields are documented in [Eligible legacy notes](docs/eligible-notes-manifest.md).
+
+Repository note IDs use their tracked repository-relative path, such as `repo:docs/adr/007.md`. The read-only projection resolves `[[Title#Heading|label]]`, explicit `repo:`, `note:`, and eligible `legacy:` IDs, plus relative Markdown links. Duplicate heading anchors receive document-order suffixes (`rollback`, `rollback-2`). Missing and ambiguous targets are reported in the outgoing relationship status. Incomplete source scans are returned with pending freshness.
 
 Setup:
 
