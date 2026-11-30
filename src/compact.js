@@ -72,6 +72,20 @@ export function renderSearchGraph(out) {
 }
 
 export function renderTrace(out) {
+  if (out && out.status) {
+    const lines = [`status\t${out.status}`];
+    if (out.hops !== null && out.hops !== undefined) lines.push(`hops\t${out.hops}`);
+    if (out.max_hops !== null && out.max_hops !== undefined) lines.push(`max_hops\t${out.max_hops}`);
+    if (Array.isArray(out.path) && out.path.length) {
+      lines.push(tsv(out.path.map((n) => ({
+        qualified_name: n.qualified_name,
+        file_path: n.file_path,
+        start_line: n.start_line,
+        end_line: n.end_line,
+      }))));
+    }
+    return lines.join('\n');
+  }
   return tsv(
     (out.nodes ?? []).map((n) => ({
       hops: n.hops,

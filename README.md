@@ -601,7 +601,7 @@ Languages without a bundled Tree-sitter grammar (for example R, SQL, GraphQL, Pr
 get lightweight pattern-based extraction instead of a full parse. Grammars run as WASM
 (`web-tree-sitter`), so there are no native bindings and nothing to compile.
 
-**Choosing `trace_path` parameters.** Callers / impact: `direction:"in"`, depth 1-3. True callees: `direction:"out"`, depth 1 (depth 2+ adds same-name noise). Test files are excluded unless `include_tests:true`.
+**Choosing `trace_path` parameters.** Callers / impact: `direction:"in"`, depth 1-3. True callees: `direction:"out"`, depth 1 (depth 2+ adds same-name noise). Test files are excluded unless `include_tests:true`. To find one route between two qualified symbols, pass `target`; the result is a bounded directed shortest path over trusted `CALLS` edges and reports `ok`, `no_path`, `hop_limit`, `unknown_source`, `unknown_target`, `ambiguous_source`, `ambiguous_target`, or `zero_hop` explicitly.
 
 ## Troubleshooting
 
