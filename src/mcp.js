@@ -22,7 +22,7 @@ export async function callTool(ctx, name, args) {
   try {
     const out = await runTool(ctx, name, args);
     const tool = toolByName(name);
-    const text = tool.compact && args?.format !== 'json' ? tool.compact(out) : JSON.stringify(out, null, 2);
+    const text = name === 'ask_flow' ? JSON.stringify(out) : tool.compact && args?.format !== 'json' ? tool.compact(out) : JSON.stringify(out, null, 2);
     const content = withHud(ctx, name, args, [{ type: 'text', text }]);
     await track(ctx, name, args, out, content);
     return { content };

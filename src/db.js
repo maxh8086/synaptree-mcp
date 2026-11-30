@@ -45,6 +45,24 @@ export class Db {
     try { return (await s.run(cypher, params)).records.map((r) => plain(r.toObject())); } finally { await s.close(); }
   }
 
+  async readTransaction(timeoutMs, work) {
+    const s = this.driver.session({ database: this.database, defaultAccessMode: neo4j.session.READ });
+    let tx;
+    try {
+      tx = s.beginTransaction({ timeout: timeoutMs });
+      const value = await work({
+        run: async (cypher, parameters = {}) => (await tx.run(cypher, parameters)).records.map((r) => plain(r.toObject())),
+      });
+      await tx.commit();
+      return value;
+    } catch (error) {
+      if (tx) await tx.rollback().catch(() => {});
+      throw error;
+    } finally {
+      await s.close();
+    }
+  }
+
   async init() {
     const w = (q) => this.run(q, {}, { write: true });
     await w(`CREATE CONSTRAINT project_index_key IF NOT EXISTS FOR (s:ProjectIndexState) REQUIRE (s.user_id, s.repo_name) IS UNIQUE`);

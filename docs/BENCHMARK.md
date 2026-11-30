@@ -108,7 +108,7 @@ Graph queries stay in the tens of milliseconds; the cost is in indexing, and re-
 | `get_graph_schema` | Which labels and edges can I query? | Called before writing Cypher so the query uses real names |
 | `detect_changes` | Is the index stale, and what changed? | Compares the stored commit sha; reads `clean` or `A/M/D` path lines |
 | `index_repository` | Index or refresh a repo | Pass the working directory as `root_path`; unchanged files are skipped |
-| `ask_flow` | Explain a flow in words | Optional; confirms the token cost first, then summarises the traced path |
+| `ask_flow` | Ground a flow answer in indexed evidence | Returns bounded nodes, stored-direction edges, continuous paths, source references and coverage for the connected host to draft from |
 
 ## Local model for summaries and review (thinker role)
 
