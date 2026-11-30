@@ -4,6 +4,7 @@
 
 ### Added
 
+- Full-profile `search_documents` indexes bounded Markdown sections and local PDF text pages with exact Unicode-token search and tenant/project-scoped excerpts. PDF edits are refreshed through `index_repository`; extraction uses local parser assets and does not perform OCR.
 - Local indexing recognizes Zig and Objective-C through the shared Tree-sitter extractor. Dart remains unavailable with the current grammar ABI. See `docs/language-coverage-baseline.md` for the runtime inventory.
 - `ask_flow` now returns a bounded, tenant-scoped `synaptree-flow-evidence/1` package with stored edge direction and provenance, continuous paths, source references, explicit coverage and host-neutral grounding guidance. It does not invoke a model. The Trace inspector renders this evidence. The Chat tab directs users to select an indexed node first.
 - `get_architecture` now includes bounded, deterministically ordered fan-in and fan-out hotspots from distinct trusted `CALLS` symbols in a ready index. Test files are excluded, and each row includes its symbol and source location; the Architecture tab displays both rankings.

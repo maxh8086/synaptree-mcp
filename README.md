@@ -61,6 +61,7 @@ locate             Where is X defined and who calls it?     Simple or qualified 
 check_changes      What did my edits break?                 Project and optional base in; findings since the base out
 search_graph       Where is symbol X defined?               Name or pattern in, TSV of qualified names out
 search_code        Which files mention this text?           Regex in, file:line:text lines out
+search_documents   Find words in Markdown or PDF content    Exact Unicode tokens in; bounded section/page excerpts out (full profile)
 get_code_snippet   What does this function look like?       Qualified name in, only that symbol's lines out
 trace_path         Who calls this? What breaks if it moves? Qualified name, direction, depth in; flat edge list out
 query_graph        Dead code, hierarchy, counts             Read-only Cypher with $user_id and $repo_name; 500 rows max
@@ -116,11 +117,13 @@ WORKSPACE_DIR (compose)        (set in .env)            Host folder mounted read
 
 ### Ignore list and staleness
 
-Indexing skips `node_modules`, `.git`, `.claude`, `.claude/worktrees`, `.worktrees`, build output and virtualenvs by default. `SYNAPTREE_IGNORE` appends more entries: a bare name (`vendor`) matches a directory anywhere, a root-relative path (`apps/legacy/generated`) matches that one directory. Any directory holding a `.git` *file* (a linked worktree or submodule) is a separate checkout and is skipped too.
+Indexing skips `node_modules`, `.git`, `.claude`, `.claude/worktrees`, `.worktrees`, build output and virtualenvs by default. `SYNAPTREE_IGNORE` appends more entries: a bare name (`vendor`) matches a directory anywhere, a root-relative path (`apps/legacy/generated`) matches that one directory. During PDF-inclusive indexing and change detection, those entries can also match PDF files by basename or exact root-relative path. Any directory holding a `.git` *file* (a linked worktree or submodule) is a separate checkout and is skipped too.
 
 When git is available and the folder is a checkout, files ignored by git are not indexed; re-index to purge ones indexed previously.
 
 Re-running `index_repository` is incremental and prunes: files that were deleted, renamed or newly ignored lose their nodes, and Folder nodes with no remaining files are removed. `index_status` returns `head_sha`, `index_sha` and `head_changed`; `stale` is true when HEAD moved since the last index (or the project has not synced for the stale period). Re-run `index_repository` (or the git hooks in `scripts/git-hooks`) to refresh. Index from the main checkout path, not a worktree.
+
+`search_documents` searches Markdown sections and PDF text pages by exact Unicode letter/number tokens; every query token must occur in a result. It returns bounded excerpts and source coordinates. Markdown indexing stores up to 8,192 Unicode code points per section. PDF indexing reads only local text layers, with limits of 1 MB per file, 100 pages and 250,000 extracted code points. Image-only, encrypted, malformed or oversized PDFs are recorded as skipped documents. No OCR, rendering or remote PDF assets are used. PDF edits are picked up by `index_repository`; the docs/designs watcher remains Markdown-only. Configuration values and source-search behavior are unchanged.
 
 Local model for `SYNAPTREE_SUMMARIZE_ON_INDEX`: in a 36-answer screen of nine Ollama models, `llama3.2:3b-16k` scored 28/36 at 0.8 s/task, one answer behind `llama3.1:8b` (29/36, 6.1 s/task); models under 3B failed every summary task. See [docs/BENCHMARK.md](docs/BENCHMARK.md#local-model-for-summaries-and-review-thinker-role).
 

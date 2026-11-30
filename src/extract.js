@@ -3,6 +3,7 @@
 //   { symbols:[{name,kind,start,end,parent,owner,doc,signature}], imports:[string],
 //     refs:[{kind:'call'|'type'|'heritage',name,recv,from,rel,line}], routes:[{method,path,line,handler}] }
 // `parent` / `from` are indexes into `symbols` (-1 = file level). The linker (Pass 2) resolves refs.
+import { capDocumentText } from './document.js';
 
 const IDENT = /^[A-Za-z_$][\w$]*$/;
 const KIND_MAP = { Variable: 'Resource' }; // closed label set has no Variable
@@ -325,6 +326,10 @@ export function extractLite(source, cfg) {
 export function extractMarkdown(source) {
   const out = { symbols: [], imports: [], refs: [], routes: [] };
   const lines = source.split(/\r?\n/);
+  const rawLines = source.split('\n');
+  const offsets = [];
+  let offset = 0;
+  for (const line of rawLines) { offsets.push(offset); offset += line.length + 1; }
   let fence = null;
   const heads = [];
   lines.forEach((line, i) => {
@@ -340,11 +345,32 @@ export function extractMarkdown(source) {
   });
   heads.forEach((h, k) => {
     const end = k + 1 < heads.length ? heads[k + 1].line - 1 : lines.length;
+    const startOffset = offsets[h.line - 1] ?? source.length;
+    const endOffset = k + 1 < heads.length ? (offsets[heads[k + 1].line - 1] ?? source.length) : source.length;
+    const { text, tokenText, truncated } = capDocumentText(source.slice(startOffset, endOffset));
     out.symbols.push({
       name: clip(h.text, 120), kind: 'Resource', start: h.line, end: Math.max(h.line, end),
       parent: -1, owner: null, doc: '', signature: clip(`${'#'.repeat(h.level)} ${h.text}`),
+      documentContent: text, documentTokenContent: tokenText, documentTruncated: truncated,
     });
   });
+  if (heads.length) {
+    const preamble = source.slice(0, offsets[heads[0].line - 1] ?? source.length);
+    if (/\S/u.test(preamble)) {
+      const reserved = new Set(out.symbols.map((symbol) => symbol.name));
+      let name = '__synaptree_preamble__';
+      for (let suffix = 1; reserved.has(name); suffix++) name = `__synaptree_preamble__~${suffix}`;
+      const { text, tokenText, truncated } = capDocumentText(preamble);
+      out.symbols.unshift({ name, kind: 'Resource', start: 1, end: heads[0].line - 1,
+        parent: -1, owner: null, doc: '', signature: '', documentContent: text, documentTokenContent: tokenText, documentTruncated: truncated,
+        documentOnly: true });
+    }
+  } else {
+    const { text, tokenText, truncated } = capDocumentText(source);
+    out.symbols.push({ name: '__synaptree_body__', kind: 'Resource', start: 1, end: Math.max(1, lines.length),
+      parent: -1, owner: null, doc: '', signature: '', documentContent: text, documentTokenContent: tokenText, documentTruncated: truncated,
+      documentOnly: true });
+  }
   return out;
 }
 

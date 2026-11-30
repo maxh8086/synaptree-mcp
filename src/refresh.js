@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises';
+import path from 'node:path';
 import { DEFAULT_IGNORE_DIRS } from './constants.js';
 import { git } from './git.js';
 import { applyChanges, indexRepository } from './indexer.js';
@@ -14,7 +15,9 @@ export const setMeta = (ctx, p, patch) => ctx.store.update('projects', (all) => 
 export const headSha = async (root) => (await git(root, ['rev-parse', 'HEAD']))?.trim() || null;
 
 export async function refreshIndex(ctx, project, { root, force } = {}) {
-  root ??= meta(ctx, project).root;
+  const registeredRoot = meta(ctx, project).root;
+  root ??= registeredRoot;
+  const sameRegisteredRoot = !!registeredRoot && path.resolve(registeredRoot) === path.resolve(root);
   const t = { user_id: ctx.tenant.user_id, repo_name: project };
   if (!root) {
     await applyChanges(ctx.db, t, project, [], []);
@@ -23,8 +26,8 @@ export async function refreshIndex(ctx, project, { root, force } = {}) {
   const st = await fs.stat(root).catch(() => null);
   if (!st?.isDirectory()) throw new HttpError(400, `root_path is not a directory: ${root}`);
   const stats = await indexRepository(ctx.db, t, project, root, {
-    force, grammarsDir: ctx.cfg.grammarsDir, embed: makeEmbedder(ctx.cfg, ctx.db), ignore: [...DEFAULT_IGNORE_DIRS, ...(ctx.cfg.ignore ?? [])],
+    force, sameRegisteredRoot, grammarsDir: ctx.cfg.grammarsDir, embed: makeEmbedder(ctx.cfg, ctx.db), ignore: [...DEFAULT_IGNORE_DIRS, ...(ctx.cfg.ignore ?? [])],
   });
-  setMeta(ctx, project, { root, last_sync: Date.now(), index_sha: await headSha(root) });
+  if (!(stats.not_removed && !sameRegisteredRoot)) setMeta(ctx, project, { root, last_sync: Date.now(), index_sha: await headSha(root) });
   return stats;
 }

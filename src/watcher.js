@@ -48,7 +48,7 @@ export function createDesignIngestor({ db, tenant, project, root, grammarsDir, l
         if (!isMarkdown(full)) return null;
         if ((await ignoredFiles(root, [full])).length) return null;
         const source = await fs.readFile(full, 'utf8');
-        return indexFiles(db, t, project, [{ rel: relOf(root, full), source }], { grammarsDir });
+        return indexFiles(db, t, project, [{ rel: relOf(root, full), source, sourceFromDisk: true }], { grammarsDir });
       }, `index ${full}`);
     },
     remove(full) {

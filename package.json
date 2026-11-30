@@ -42,6 +42,7 @@
     "chokidar": "^5.0.0",
     "express": "^5.2.1",
     "neo4j-driver": "^6.2.0",
+    "pdfjs-dist": "4.10.38",
     "tree-sitter-wasms": "^0.1.13",
     "web-tree-sitter": "^0.22.6",
     "zod": "^4.6.5"

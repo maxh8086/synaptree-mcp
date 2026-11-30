@@ -71,6 +71,7 @@ export class Db {
     await w(`CREATE INDEX code_file_idx IF NOT EXISTS FOR (n:${ROOT_LABEL}) ON (n.user_id, n.repo_name, n.file_path)`);
     await w(`CREATE INDEX code_name_idx IF NOT EXISTS FOR (n:${ROOT_LABEL}) ON (n.user_id, n.repo_name, n.name)`);
     await w(`CREATE FULLTEXT INDEX ${INDEX_NAMES.fulltext ?? 'code_fulltext_idx'} IF NOT EXISTS FOR (n:${ROOT_LABEL}) ON EACH [n.name, n.qualified_name, n.signature, n.docstring]`);
+    await w(`CREATE FULLTEXT INDEX document_fulltext_idx IF NOT EXISTS FOR (n:${ROOT_LABEL}) ON EACH [n.document_scope, n.document_terms] OPTIONS {indexConfig: {\`fulltext.analyzer\`: 'standard-no-stop-words'}}`);
     await w(`CREATE VECTOR INDEX ${INDEX_NAMES.vector ?? 'code_embedding_idx'} IF NOT EXISTS FOR (n:${ROOT_LABEL}) ON (n.embedding) OPTIONS {indexConfig: {\`vector.dimensions\`: ${EMBEDDING_DIMS}, \`vector.similarity_function\`: 'cosine'}}`);
     await initGraphRagSchema(this);
     await initNoteSchema(this);
@@ -380,6 +381,17 @@ export class Db {
   async fileHashes(t) {
     const rows = await this.run(`MATCH (f:File {user_id:$u, repo_name:$r}) RETURN f.file_path AS p, f.sha256 AS h`, { u: t.user_id, r: t.repo_name });
     return new Map(rows.map((x) => [x.p, x.h]));
+  }
+
+  async documentVersions(t) {
+    const rows = await this.run(`MATCH (f:File {user_id:$u, repo_name:$r}) WHERE f.document_extraction_version IS NOT NULL
+      RETURN f.file_path AS p, f.document_extraction_version AS version`, { u: t.user_id, r: t.repo_name });
+    return new Map(rows.map((row) => [row.p, Number(row.version?.toNumber?.() ?? row.version)]));
+  }
+
+  async documentIndexReady() {
+    const rows = await this.run(`SHOW FULLTEXT INDEXES YIELD name, state WHERE name = 'document_fulltext_idx' RETURN state`);
+    return rows[0]?.state === 'ONLINE';
   }
 
   async staleRefs(t) {

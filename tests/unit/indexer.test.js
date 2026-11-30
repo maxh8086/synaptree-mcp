@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import { runTool } from '../../src/mcp.js';
 import { REFS_VERSION, RELINK_TYPES } from '../../src/constants.js';
-import { indexFiles, indexRepository, sha256 } from '../../src/indexer.js';
+import { documentResourceRoot, indexFiles, indexRepository, sha256, walk } from '../../src/indexer.js';
+import { textPdf } from '../helpers/pdf-fixture.js';
 
 // In-memory stand-in for Db: records writes so incremental behaviour can be asserted without Neo4j.
 const fakeDb = () => {
@@ -171,7 +173,6 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { walk } from '../../src/indexer.js';
 
 const pruningDb = () => {
   const db = fakeDb();
@@ -187,6 +188,246 @@ const pruningDb = () => {
 };
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'idx-'));
 const put = (root, rel, body) => { const f = path.join(root, rel); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, body); };
+
+test('indexRepository indexes PDF pages beside a same-stem Markdown file and deterministic rejects replace old pages', async (t) => {
+  const root = tmp(), db = fakeDb();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  db.documentVersions = async () => new Map([...db.files].flatMap(([rel, row]) => {
+    const file = row.nodes.find((node) => node.label === 'File');
+    return file?.document_extraction_version ? [[rel, file.document_extraction_version]] : [];
+  }));
+  put(root, 'manual.md', '# Manual\nmarkdownneedle');
+  put(root, 'manual.pdf', textPdf(['pdfneedle one', 'pdfneedle two']));
+  const textOnly = [];
+  for await (const file of walk(root)) textOnly.push(path.basename(file));
+  assert.deepEqual(textOnly, ['manual.md']);
+  const withPdf = [];
+  for await (const file of walk(root, undefined, undefined, { includePdf: true })) withPdf.push(path.basename(file));
+  assert.deepEqual(withPdf.sort(), ['manual.md', 'manual.pdf']);
+  const result = await indexRepository(db, T, 'proj', root);
+  assert.equal(result.indexed, 2);
+  assert.equal(result.documents_skipped, 0);
+  const pdfNodes = db.files.get('manual.pdf').nodes;
+  assert.equal(db.files.get('manual.pdf').hash, sha256(textPdf(['pdfneedle one', 'pdfneedle two'])));
+  assert.equal(pdfNodes.find((node) => node.label === 'File').document_status, 'indexed');
+  assert.deepEqual(pdfNodes.filter((node) => node.page).map((node) => node.qualified_name), [
+    `${documentResourceRoot('proj', 'manual.pdf', 'pdf')}.page.1`,
+    `${documentResourceRoot('proj', 'manual.pdf', 'pdf')}.page.2`,
+  ]);
+  assert.equal(pdfNodes.find((node) => node.label === 'File').document_only, true);
+  assert.ok(pdfNodes.filter((node) => node.page).every((node) => node.document_only && node.document_scope));
+
+  put(root, 'manual.pdf', Buffer.from('not a PDF'));
+  const rejected = await indexRepository(db, T, 'proj', root);
+  assert.equal(rejected.documents_skipped, 1);
+  assert.deepEqual(rejected.documents_skipped_by_reason, { invalid_pdf: 1 });
+  assert.equal(db.files.get('manual.pdf').nodes.filter((node) => node.page).length, 0);
+  assert.equal(db.files.get('manual.pdf').nodes.find((node) => node.label === 'File').document_status, 'skipped');
+  assert.ok(db.files.has('manual.md'));
+  put(root, 'manual.pdf', textPdf(['valid again']));
+  const restored = await indexRepository(db, T, 'proj', root);
+  assert.equal(restored.documents_skipped, 0);
+  assert.equal(db.files.get('manual.pdf').nodes.find((node) => node.label === 'File').document_status, 'indexed');
+  assert.equal(db.files.get('manual.pdf').nodes.filter((node) => node.page).length, 1);
+});
+
+test('PDF parser failures preserve prior indexed pages and hash for retry; oversize PDFs get skip metadata', async (t) => {
+  const root = tmp(), db = fakeDb();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  db.documentVersions = async () => new Map([...db.files].flatMap(([rel, row]) => {
+    const file = row.nodes.find((node) => node.label === 'File');
+    return file?.document_extraction_version ? [[rel, file.document_extraction_version]] : [];
+  }));
+  put(root, 'a.pdf', textPdf(['valid text']));
+  await indexRepository(db, T, 'proj', root);
+  const previousHash = db.files.get('a.pdf').hash;
+  const previousPages = db.files.get('a.pdf').nodes.filter((node) => node.page);
+  put(root, 'a.pdf', textPdf(['changed text']));
+  const failed = await indexRepository(db, T, 'proj', root, { pdfExtractor: async () => { throw new Error('parser runtime failure'); } });
+  assert.equal(failed.failed, 1);
+  assert.equal(db.files.get('a.pdf').hash, previousHash);
+  assert.deepEqual(db.files.get('a.pdf').nodes.filter((node) => node.page), previousPages);
+
+  put(root, 'a.pdf', Buffer.alloc(1_000_001));
+  const oversize = await indexRepository(db, T, 'proj', root);
+  assert.equal(oversize.documents_skipped, 1);
+  assert.deepEqual(oversize.documents_skipped_by_reason, { oversize: 1 });
+  assert.match(db.files.get('a.pdf').hash, /^oversize:[a-f0-9]{64}$/);
+  assert.equal(db.files.get('a.pdf').nodes.find((node) => node.label === 'File').document_status, 'skipped');
+  assert.equal(db.files.get('a.pdf').nodes.find((node) => node.label === 'File').document_skip_reason, 'oversize');
+  assert.equal(db.files.get('a.pdf').nodes.filter((node) => node.page).length, 0);
+  put(root, 'a.pdf', textPdf(['small again']));
+  const restored = await indexRepository(db, T, 'proj', root);
+  assert.equal(restored.failed, 0);
+  assert.equal(db.files.get('a.pdf').nodes.find((node) => node.label === 'File').document_status, 'indexed');
+  assert.equal(db.files.get('a.pdf').nodes.filter((node) => node.page).length, 1);
+});
+
+test('document-only resource IDs cannot collide with ordinary Markdown headings and deletes stay file-owned', async (t) => {
+  const root = tmp(), db = fakeDb();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  db.documentVersions = async () => new Map([...db.files].flatMap(([rel, row]) => {
+    const file = row.nodes.find((node) => node.label === 'File');
+    return file?.document_extraction_version ? [[rel, file.document_extraction_version]] : [];
+  }));
+  put(root, 'manual.pdf', textPdf(['pdf page']));
+  const legacyDigest = crypto.createHash('sha256').update('manual.pdf\0pdf').digest('hex').slice(0, 24);
+  const collisionPath = `__synaptree_document/pdf/${legacyDigest}/page.md`;
+  put(root, collisionPath, '# 1\nmarkdown heading');
+  await indexRepository(db, T, 'proj', root);
+  const pdfPage = db.files.get('manual.pdf').nodes.find((node) => node.page === 1);
+  const markdownHeading = db.files.get(collisionPath).nodes.find((node) => node.name === '1');
+  assert.ok(pdfPage && markdownHeading);
+  assert.equal(markdownHeading.qualified_name, `proj.__synaptree_document.pdf.${legacyDigest}.page.1`);
+  assert.notEqual(pdfPage.qualified_name, markdownHeading.qualified_name);
+  assert.match(pdfPage.qualified_name, /^__synaptree_document_resource__\./);
+  assert.ok(!pdfPage.qualified_name.startsWith('proj.'));
+  assert.notEqual(documentResourceRoot('proj', 'a\\b.pdf', 'pdf'), documentResourceRoot('proj', 'a/b.pdf', 'pdf'));
+  assert.equal(db.files.get('manual.pdf').nodes.find((node) => node.label === 'File').document_only, true);
+  await indexRepository(db, T, 'proj', root, { ignore: ['manual.pdf'] });
+  assert.equal(db.files.has('manual.pdf'), false);
+  assert.equal(db.files.has(collisionPath), true);
+  assert.equal(db.files.get(collisionPath).nodes.some((node) => node.qualified_name === markdownHeading.qualified_name), true);
+});
+
+test('push-only Markdown AST without extracted document content does not claim document extraction version', async () => {
+  const db = fakeDb();
+  let begins = 0;
+  db.beginIndexBuild = async () => { begins++; return 'token'; };
+  db.finishIndexBuild = async () => {};
+  db.failIndexBuild = async () => {};
+  db.indexReadState = async () => {};
+  db.documentVersions = async () => new Map([...db.files].flatMap(([rel, row]) => {
+    const file = row.nodes.find((node) => node.label === 'File');
+    return file?.document_extraction_version ? [[rel, file.document_extraction_version]] : [];
+  }));
+  const entry = { rel: 'guide.md', hash: 'fixed-hash', ast: { symbols: [
+    { name: 'Heading', kind: 'Resource', start: 1, end: 2, parent: -1,
+      documentFormat: 'markdown', documentContent: 'synthetic input', documentOnly: true, documentTokenContent: 'synthetic input', page: 9 },
+    { name: 'Nested', kind: 'Resource', start: 2, end: 2, parent: 0 },
+  ], imports: [], refs: [{ kind: 'call', name: 'helper', from: 1, line: 2 }], routes: [] } };
+  await indexFiles(db, T, 'proj', [entry], {});
+  const firstNodes = db.files.get('guide.md').nodes;
+  assert.equal(firstNodes.find((node) => node.label === 'File').document_extraction_version, undefined);
+  assert.ok(firstNodes.every((node) => node.document_content === undefined && node.document_only === undefined && node.page === undefined));
+  assert.ok(firstNodes.some((node) => node.name === 'Heading'));
+  assert.ok(firstNodes.some((node) => node.name === 'Nested' && node.qualified_name === 'proj.guide.Heading.Nested'));
+  const stored = JSON.parse(firstNodes.find((node) => node.label === 'File').refs);
+  assert.equal(stored.pending[0].fromQn, 'proj.guide.Heading.Nested');
+  await indexFiles(db, T, 'proj', [entry], {});
+  assert.equal(begins, 1);
+});
+
+test('untrusted raw Markdown indexing keeps only real heading Resources', async () => {
+  const db = fakeDb();
+  await indexFiles(db, T, 'proj', [
+    { rel: 'preamble.md', source: 'intro text\n# Real heading\nbody' },
+    { rel: 'body.md', source: 'headingless body text' },
+  ], {});
+  const headings = db.files.get('preamble.md').nodes.filter((node) => node.label === 'Resource');
+  assert.deepEqual(headings.map((node) => node.name), ['Real heading']);
+  assert.ok(headings.every((node) => node.document_content === undefined && node.document_only === undefined));
+  assert.equal(db.files.get('body.md').nodes.some((node) => node.label === 'Resource'), false);
+});
+
+test('successful empty walk removes missing document paths only for the registered root', async (t) => {
+  for (const rel of ['only.pdf', 'only.md']) {
+    const root = tmp(), db = fakeDb();
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    db.documentVersions = async () => new Map([...db.files].flatMap(([file, row]) => {
+      const entry = row.nodes.find((node) => node.label === 'File');
+      return entry?.document_extraction_version ? [[file, entry.document_extraction_version]] : [];
+    }));
+    put(root, rel, rel.endsWith('.pdf') ? textPdf(['only document']) : '# Only\nonly document');
+    await indexRepository(db, T, 'proj', root, { sameRegisteredRoot: true });
+    assert.equal(db.files.has(rel), true);
+    fs.rmSync(path.join(root, rel));
+    const removed = await indexRepository(db, T, 'proj', root, { sameRegisteredRoot: true });
+    assert.equal(removed.removed, 1, `${rel} should be removed after a successful empty walk`);
+    assert.equal(db.files.has(rel), false);
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('push-only PDF path does not invoke raw PDF extraction without bounded disk bytes', async () => {
+  const db = fakeDb();
+  const result = await indexFiles(db, T, 'proj', [{ rel: 'manual.pdf', hash: 'push-hash', source: 'not parser input' }], {
+    pdfExtractor: async () => { throw new Error('must not parse push-only PDF data'); },
+  });
+  assert.equal(result.skipped, 1);
+  assert.equal(db.files.has('manual.pdf'), false);
+});
+
+test('unchanged Markdown files backfill when their per-file document extraction version is stale', async (t) => {
+  const root = tmp(), db = fakeDb();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  db.documentVersions = async () => new Map([...db.files].flatMap(([rel, row]) => {
+    const file = row.nodes.find((node) => node.label === 'File');
+    return file?.document_extraction_version ? [[rel, file.document_extraction_version]] : [];
+  }));
+  put(root, 'guide.markdown', '# Guide\nsearchable body');
+  await indexRepository(db, T, 'proj', root);
+  delete db.files.get('guide.markdown').nodes.find((node) => node.label === 'File').document_extraction_version;
+  const backfill = await indexRepository(db, T, 'proj', root);
+  assert.equal(backfill.indexed, 1);
+  assert.equal(db.files.get('guide.markdown').nodes.find((node) => node.label === 'File').document_extraction_version, 1);
+  assert.ok(db.files.get('guide.markdown').nodes.some((node) => node.document_content === '# Guide\nsearchable body'));
+});
+
+test('PDF traversal preserves repository ignore rules', async (t) => {
+  const root = tmp(), db = fakeDb();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const { execFileSync } = await import('node:child_process');
+  try { execFileSync('git', ['--version'], { stdio: 'ignore' }); } catch { return t.skip('git not on PATH'); }
+  execFileSync('git', ['init', '-q'], { cwd: root, stdio: 'ignore' });
+  put(root, '.gitignore', 'private.pdf\n');
+  put(root, 'private.pdf', textPdf(['must be ignored']));
+  const result = await indexRepository(db, T, 'proj', root);
+  assert.equal(result.indexed, 0);
+  assert.equal(db.files.has('private.pdf'), false);
+});
+
+test('optional embeddings do not receive document text, scope, terms, truncation, or page fields', async (t) => {
+  const root = tmp(), db = fakeDb();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  put(root, 'guide.md', '# Private content\nsecret document phrase');
+  let received;
+  await indexRepository(db, T, 'proj', root, { embed: async (_tenant, built) => { received = built; } });
+  const serialized = JSON.stringify(received);
+  assert.ok(received[0].nodes.some((node) => node.label === 'Resource' && node.document_format === 'markdown'), 'legacy Markdown heading Resource remains in embedding input');
+  assert.equal(received.some((file) => file.nodes.some((node) => node.document_only)), false, 'document-only Resources are removed before embedding');
+  for (const field of ['document_content', 'document_terms', 'document_scope', 'document_truncated', 'page']) {
+    assert.equal(serialized.includes(field), false, `${field} must be excluded from embedding inputs`);
+  }
+  assert.equal(serialized.includes('secret document phrase'), false);
+});
+
+test('oversize PDF replacement still runs when another read error prevents unrelated mass pruning', async (t) => {
+  const root = tmp(), db = fakeDb();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  db.documentVersions = async () => new Map([...db.files].flatMap(([rel, row]) => {
+    const file = row.nodes.find((node) => node.label === 'File');
+    return file?.document_extraction_version ? [[rel, file.document_extraction_version]] : [];
+  }));
+  put(root, 'manual.pdf', textPdf(['old page']));
+  put(root, 'old.js', 'export const oldFile = true;');
+  await indexRepository(db, T, 'proj', root);
+  fs.rmSync(path.join(root, 'old.js'));
+  put(root, 'broken.js', 'export const broken = true;');
+  put(root, 'manual.pdf', Buffer.alloc(1_000_001));
+  const originalReadFile = fsp.readFile;
+  fsp.readFile = async (file, ...args) => {
+    if (path.resolve(String(file)) === path.join(root, 'broken.js')) throw new Error('simulated read error');
+    return originalReadFile.call(fsp, file, ...args);
+  };
+  let result;
+  try { result = await indexRepository(db, T, 'proj', root); }
+  finally { fsp.readFile = originalReadFile; }
+  assert.equal(result.documents_skipped, 1);
+  assert.equal(result.documents_skipped_by_reason.oversize, 1);
+  assert.equal(db.files.get('manual.pdf').nodes.filter((node) => node.page).length, 0);
+  assert.equal(db.files.has('old.js'), true);
+});
 
 for (const [method, blocked] of [['readdir', 'sub'], ['readFile', 'sub/b.js'], ['stat', 'sub/b.js']]) {
   test(`failed ${method} preserves the index and still refreshes readable files`, async (t) => {

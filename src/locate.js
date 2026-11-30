@@ -60,13 +60,13 @@ export async function searchText(root, pattern, limit, literal = false) {
 }
 
 const scope = 'user_id:$u, repo_name:$r';
-const symbols = 'NOT n:File AND NOT n:Folder AND NOT n:Project';
+const symbols = 'NOT n:File AND NOT n:Folder AND NOT n:Project AND coalesce(n.document_only,false)=false';
 const singleLine = text => String(text ?? '').replace(/\s+/g, ' ').trim();
 
 async function callers(ctx, args, includeTests, read) {
   const rows = await ctx.db.run(
     `MATCH (n:${ROOT_LABEL} {${scope}, qualified_name:$q})<-[e:CALLS|CALL_REFERENCE|USAGE]-(c:${ROOT_LABEL} {${scope}})
-      WHERE ${symbols}
+      WHERE ${symbols} AND coalesce(c.document_only,false)=false
       RETURN c.qualified_name AS qualified_name, c.name AS name, c.file_path AS file_path, c.start_line AS start_line,
              c:File AS is_file, type(e) AS edge_type, e.lines AS lines, e.line AS line, e.ambiguous AS ambiguous, e.inferred AS inferred, e.provenance AS provenance`, args);
   const grouped = new Map();

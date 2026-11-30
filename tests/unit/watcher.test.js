@@ -72,6 +72,8 @@ test('upsert reads the file and routes it through indexFiles as a File with head
     const labels = written[0].nodes.map((n) => n.label);
     assert.ok(labels.includes('File'));
     assert.equal(written[0].nodes.filter((n) => n.label === 'Resource').length, 2);
+    assert.equal(written[0].nodes.find((n) => n.label === 'File').document_extraction_version, 1);
+    assert.ok(written[0].nodes.some((n) => n.label === 'Resource' && n.document_content && n.document_scope));
   } finally {
     await fs.rm(tmp, { recursive: true, force: true });
   }

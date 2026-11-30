@@ -18,7 +18,8 @@ function fixture({ root, defs = [def], edges = [], count = defs.length, error } 
       if (cy.includes('count(')) return [{ count }];
       assert.match(cy, /CodeNode/);
       const field = cy.includes('qualified_name:$q') ? 'qualified_name' : 'name';
-      return defs.filter(n => n[field] === args.q).map(n => ({ n }));
+      const documentFiltered = /coalesce\(n\.document_only,false\)=false/.test(cy);
+      return defs.filter(n => n[field] === args.q && (!documentFiltered || !n.document_only)).map(n => ({ n }));
     },
   } };
   return async (symbol, include_tests = false) => renderLocate(await locate(ctx, { project: 'p', symbol, include_tests }, async () => {
@@ -88,6 +89,12 @@ test('outside paths use stored code and omit caller text', async t => {
   const file_path = '../outside.js';
   const run = fixture({ root, defs: [{ ...def, file_path }], edges: [edge(file_path, 'use', [1])] });
   assert.equal(await run('pick'), '../outside.js:1-2 p.pick\nstored\ncallers 1\n../outside.js:1 use [evidence: extracted; call trust: untrusted]');
+});
+
+test('locate excludes document-only PDF pages before disk or stored-source reads', async () => {
+  const page = { ...def, name: 'page 1', qualified_name: 'p.__synaptree_document.pdf.abcd.page.1',
+    file_path: 'manual.pdf', document_only: true, document_format: 'pdf' };
+  assert.equal(await fixture({ defs: [page] })('page 1'), '# no match');
 });
 
 test('inferred references are labeled separately and do not count as definite callers', async () => {

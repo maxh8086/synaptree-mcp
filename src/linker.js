@@ -1,6 +1,8 @@
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { parse } from '@babel/parser';
 import { CALLABLE_KINDS, TYPE_KINDS } from './constants.js';
+import { documentTokenDigests } from './document.js';
 
 const posix = (p) => p.split(path.sep).join('/');
 const MAX_AMBIGUOUS = 3;
@@ -113,7 +115,7 @@ export function proveLlmBinding(files) {
 
 // Pass 1: turn one file's extraction into nodes plus structural edges.
 // Nodes carry a qualified_name of the form <project>.<path parts>.<symbol>; collisions get a ~line suffix.
-export function buildFile(project, filePath, extraction, { lang = '', source = null, maxSource = 8192 } = {}) {
+export function buildFile(project, filePath, extraction, { lang = '', source = null, maxSource = 8192, childRoot = null, documentRoot = null } = {}) {
   const rel = posix(filePath);
   const parts = rel.split('/');
   const fileName = parts.pop();
@@ -136,23 +138,34 @@ export function buildFile(project, filePath, extraction, { lang = '', source = n
   edges.push({ type: 'CONTAINS_FILE', from: parentQn, to: fileQn });
 
   const base = fileName.replace(/\.[^.]+$/, '');
-  const root = `${acc}.${base}`;
+  const root = childRoot ?? `${acc}.${base}`;
   const symQn = [];
   const used = new Set();
   const syms = extraction.symbols ?? [];
   syms.forEach((s, i) => {
     const parent = s.parent >= 0 ? symQn[s.parent] : root;
-    let qn = `${parent}.${s.name}`;
+    let qn = Number.isInteger(s.page) ? `${documentRoot ?? childRoot ?? root}.page.${s.page}`
+      : s.documentOnly && documentRoot ? `${documentRoot}.${s.name}` : `${parent}.${s.name}`;
     if (used.has(qn)) qn = `${qn}~${s.start}`;
     used.add(qn);
     symQn[i] = qn;
     const parentSym = s.parent >= 0 ? syms[s.parent] : null;
     const label = s.kind === 'Function' && parentSym && TYPES.has(parentSym.kind) ? 'Method' : s.kind;
-    addNode({
-      qualified_name: qn, label, name: s.name, file_path: rel, start_line: s.start, end_line: s.end,
+    const node = {
+      qualified_name: qn, label, name: s.name, file_path: rel,
       signature: (s.signature ?? '').slice(0, 300), docstring: (s.doc ?? '').slice(0, 500), language: lang,
       source: typeof source === "string" ? source.split(String.fromCharCode(10)).slice(s.start - 1, s.end).join(String.fromCharCode(10)).slice(0, maxSource) : "",
-    });
+    };
+    if (Number.isInteger(s.page)) node.page = s.page;
+    else { node.start_line = s.start; node.end_line = s.end; }
+    if (label === 'Resource' && typeof s.documentContent === 'string') {
+      node.document_content = s.documentContent;
+      node.document_terms = documentTokenDigests(s.documentTokenContent ?? s.documentContent).join(' ');
+      node.document_truncated = !!s.documentTruncated;
+      node.document_format = s.documentFormat ?? 'markdown';
+      if (s.documentOnly) node.document_only = true;
+    }
+    addNode(node);
     if (parentSym) {
       edges.push({ type: label === 'Method' ? 'DEFINES_METHOD' : 'DEFINES', from: symQn[s.parent], to: qn });
       edges.push({ type: 'MEMBER_OF', from: qn, to: symQn[s.parent] });
