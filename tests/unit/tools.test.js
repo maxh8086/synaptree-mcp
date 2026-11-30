@@ -116,6 +116,77 @@ test('trace_path excludes test files unless include_tests', async () => {
   assert.equal(calls.at(-1).params.tests, true);
 });
 
+test('trace_path target returns a bounded trusted CALLS route', async () => {
+  const { ctx, calls } = makeCtx();
+  ctx.db.run = async (cy) => {
+    calls.push({ cy });
+    if (cy.includes('WHERE n.qualified_name IN')) return [
+      { qualified_name: 'p.a', name: 'a', file_path: 'a.js', start_line: 1, end_line: 2 },
+      { qualified_name: 'p.b', name: 'b', file_path: 'b.js', start_line: 3, end_line: 4 },
+    ];
+    if (cy.includes('MATCH path') && cy.includes('RETURN length(path)')) return [{ hops: 1, path: [
+      { qualified_name: 'p.a', file_path: 'a.js', start_line: 1 },
+      { qualified_name: 'p.b', file_path: 'b.js', start_line: 3 },
+    ] }];
+    return [];
+  };
+  const result = await runTool(ctx, 'trace_path', { project: 'p', qualified_name: 'p.a', target: 'p.b', depth: 2 });
+  assert.equal(result.status, 'ok');
+  assert.equal(result.hops, 1);
+  assert.match(calls.find((c) => c.cy.includes('MATCH path')).cy, /-\[:CALLS\*1\.\.2\]->/);
+  assert.match(calls.find((c) => c.cy.includes('MATCH path')).cy, /coalesce\(e\.inferred,false\)=false/);
+});
+
+test('trace_path target reports unknown and identical endpoints explicitly', async () => {
+  const { ctx } = makeCtx();
+  ctx.db.run = async (cy) => cy.includes('WHERE n.qualified_name IN')
+    ? [{ qualified_name: 'p.a', name: 'a', file_path: 'a.js', start_line: 1 }]
+    : [];
+  const unknown = await runTool(ctx, 'trace_path', { project: 'p', qualified_name: 'p.a', target: 'p.missing' });
+  assert.equal(unknown.status, 'unknown_target');
+  const same = await runTool(ctx, 'trace_path', { project: 'p', qualified_name: 'p.a', target: 'p.a' });
+  assert.equal(same.status, 'zero_hop');
+  assert.equal(same.hops, 0);
+});
+
+test('trace_path zero-hop respects test-file exclusion', async () => {
+  const { ctx } = makeCtx();
+  ctx.db.run = async (cy) => cy.includes('WHERE n.qualified_name IN')
+    ? [{ qualified_name: 'p.a', name: 'a', file_path: 'tests/a.test.js', start_line: 1 }]
+    : [];
+  const excluded = await runTool(ctx, 'trace_path', { project: 'p', qualified_name: 'p.a', target: 'p.a' });
+  assert.equal(excluded.status, 'no_path');
+  const included = await runTool(ctx, 'trace_path', { project: 'p', qualified_name: 'p.a', target: 'p.a', include_tests: true });
+  assert.equal(included.status, 'zero_hop');
+});
+
+test('trace_path target distinguishes ambiguous, no-path, and hop-limit outcomes', async () => {
+  const { ctx } = makeCtx();
+  let mode = 'ambiguous';
+  ctx.db.run = async (cy) => {
+    if (cy.includes('WHERE n.qualified_name IN')) {
+      if (mode === 'ambiguous') return [
+        { qualified_name: 'p.a', file_path: 'a1.js' }, { qualified_name: 'p.a', file_path: 'a2.js' },
+        { qualified_name: 'p.b', file_path: 'b.js' },
+      ];
+      if (mode === 'ambiguous-target') return [
+        { qualified_name: 'p.a', file_path: 'a.js' },
+        { qualified_name: 'p.b', file_path: 'b1.js' }, { qualified_name: 'p.b', file_path: 'b2.js' },
+      ];
+      return [{ qualified_name: 'p.a', file_path: 'a.js' }, { qualified_name: 'p.b', file_path: 'b.js' }];
+    }
+    if (mode === 'hop') return cy.includes('*2..5') ? [{ hops: 2 }] : [];
+    return [];
+  };
+  assert.equal((await runTool(ctx, 'trace_path', { project: 'p', qualified_name: 'p.a', target: 'p.b' })).status, 'ambiguous_source');
+  mode = 'ambiguous-target';
+  assert.equal((await runTool(ctx, 'trace_path', { project: 'p', qualified_name: 'p.a', target: 'p.b' })).status, 'ambiguous_target');
+  mode = 'none';
+  assert.equal((await runTool(ctx, 'trace_path', { project: 'p', qualified_name: 'p.a', target: 'p.b' })).status, 'no_path');
+  mode = 'hop';
+  assert.equal((await runTool(ctx, 'trace_path', { project: 'p', qualified_name: 'p.a', target: 'p.b', depth: 1 })).status, 'hop_limit');
+});
+
 test('query_graph preserves public refs and hides stored File refs by value', async () => {
   const { ctx } = makeCtx();
   const stored = ' ' + JSON.stringify({ v: 1, pending: [], imports: [] });

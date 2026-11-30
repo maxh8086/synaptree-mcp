@@ -154,6 +154,54 @@ async function traceRows(ctx, p, qn, { direction = 'both', depth = 2, edge_types
     { u: ctx.tenant.user_id, r: p, q: qn, tests: !!include_tests, testPath: TEST_PATH });
 }
 
+// Return one shortest directed route between two symbols. This deliberately uses
+// only deterministic CALLS edges; inferred/ambiguous links are excluded.
+async function directedPath(ctx, p, sourceQn, targetQn, { depth = 2, include_tests = false } = {}) {
+  const d = Math.min(Math.max(parseInt(depth, 10) || 1, 1), 5);
+  const params = { u: ctx.tenant.user_id, r: p, source: sourceQn, target: targetQn };
+  const endpointRows = await ctx.db.run(
+    `MATCH (n:${ROOT_LABEL} {user_id:$u, repo_name:$r})
+     WHERE n.qualified_name IN [$source, $target]
+     RETURN n.qualified_name AS qualified_name, n.name AS name, n.file_path AS file_path,
+            n.start_line AS start_line, n.end_line AS end_line`, params);
+  const counts = new Map();
+  for (const row of endpointRows) counts.set(row.qualified_name, (counts.get(row.qualified_name) ?? 0) + 1);
+  const endpointStatus = (qn, kind) => !counts.has(qn) ? `unknown_${kind}` : counts.get(qn) > 1 ? `ambiguous_${kind}` : null;
+  const sourceStatus = endpointStatus(sourceQn, 'source');
+  if (sourceStatus) return { status: sourceStatus, source: sourceQn, target: targetQn, hops: null, path: [] };
+  const targetStatus = endpointStatus(targetQn, 'target');
+  if (targetStatus) return { status: targetStatus, source: sourceQn, target: targetQn, hops: null, path: [] };
+  if (sourceQn === targetQn) {
+    const endpoint = endpointRows.find((n) => n.qualified_name === sourceQn);
+    const isTest = endpoint?.file_path && new RegExp(TEST_PATH.replace(/^\(\?i\)/, ''), 'i').test(endpoint.file_path);
+    if (!include_tests && isTest) return { status: 'no_path', source: sourceQn, target: targetQn, hops: null, max_hops: d, path: [] };
+    return { status: 'zero_hop', source: sourceQn, target: targetQn, hops: 0, path: endpoint ? [endpoint] : [] };
+  }
+
+  const query =
+    `MATCH (s:${ROOT_LABEL} {user_id:$u, repo_name:$r, qualified_name:$source})
+     MATCH (t:${ROOT_LABEL} {user_id:$u, repo_name:$r, qualified_name:$target})
+     MATCH path = (s)-[:CALLS*1..${d}]->(t)
+     WHERE all(e IN relationships(path) WHERE coalesce(e.ambiguous,false)=false AND coalesce(e.inferred,false)=false)
+       AND all(n IN nodes(path) WHERE n.file_path IS NULL OR NOT (n.file_path =~ $testPath) OR $tests)
+     WITH path ORDER BY length(path) LIMIT 1
+     RETURN length(path) AS hops,
+       [n IN nodes(path) | {qualified_name:n.qualified_name, name:n.name, file_path:n.file_path, start_line:n.start_line, end_line:n.end_line}] AS path`;
+  const rows = await ctx.db.run(query, { ...params, tests: !!include_tests, testPath: TEST_PATH });
+  if (rows.length) return { status: 'ok', source: sourceQn, target: targetQn, hops: Number(rows[0].hops), path: rows[0].path ?? [] };
+  if (d < 5) {
+    const farther = await ctx.db.run(
+      `MATCH (s:${ROOT_LABEL} {user_id:$u, repo_name:$r, qualified_name:$source})
+       MATCH (t:${ROOT_LABEL} {user_id:$u, repo_name:$r, qualified_name:$target})
+       MATCH path = (s)-[:CALLS*${d + 1}..5]->(t)
+       WHERE all(e IN relationships(path) WHERE coalesce(e.ambiguous,false)=false AND coalesce(e.inferred,false)=false)
+         AND all(n IN nodes(path) WHERE n.file_path IS NULL OR NOT (n.file_path =~ $testPath) OR $tests)
+       RETURN length(path) AS hops LIMIT 1`, { ...params, tests: !!include_tests, testPath: TEST_PATH });
+    if (farther.length) return { status: 'hop_limit', source: sourceQn, target: targetQn, hops: null, max_hops: d, path: [] };
+  }
+  return { status: 'no_path', source: sourceQn, target: targetQn, hops: null, max_hops: d, path: [] };
+}
+
 const readyGraphRead = (ctx, project, work) => ctx.db.withReadyIndex
   ? ctx.db.withReadyIndex({ user_id: ctx.tenant.user_id, repo_name: project }, work) : work();
 
@@ -517,11 +565,13 @@ export function buildTools() {
       });
     }, C.renderSnippet);
 
-  add('trace_path', 'Graph walk from ONE symbol (qualified_name from search_graph). Pick params by question: WHO CALLS X / impact of changing X -> direction:"in", depth 1-3. WHAT DOES X CALL -> direction:"out", depth:1 (true callees; depth 2+ pulls in same-name noise such as .get/.set/.find because receiver calls resolve by name). Default depth is 2, direction both: use only for a quick neighbourhood. Test files are excluded unless include_tests:true. Not for reading code (use get_code_snippet), text/regex matches (use search_code) or counts/filters (use query_graph).',
-    { project, qualified_name: z.string(), direction: z.enum(['in', 'out', 'both']).optional(), depth: z.number().int().min(1).max(5).optional(), edge_types: z.array(z.string()).optional(), include_tests: z.boolean().optional() },
+  add('trace_path', 'Graph walk from ONE symbol (qualified_name from search_graph). Pass target to return one bounded directed route using trusted CALLS edges only. Without target, the original neighbourhood walk is preserved. Pick params by question: WHO CALLS X / impact of changing X -> direction:"in", depth 1-3. WHAT DOES X CALL -> direction:"out", depth:1. Test files are excluded unless include_tests:true. Not for reading code (use get_code_snippet), text/regex matches (use search_code) or counts/filters (use query_graph).',
+    { project, qualified_name: z.string(), target: z.string().optional(), direction: z.enum(['in', 'out', 'both']).optional(), depth: z.number().int().min(1).max(5).optional(), edge_types: z.array(z.string()).optional(), include_tests: z.boolean().optional() },
     async (ctx, a) => {
       await refreshIndex(ctx, a.project).catch(() => {});
-      return readyGraphRead(ctx, a.project, async () => ({ nodes: await traceRows(ctx, a.project, a.qualified_name, a) }));
+      return readyGraphRead(ctx, a.project, async () => a.target !== undefined
+        ? directedPath(ctx, a.project, a.qualified_name, a.target, a)
+        : ({ nodes: await traceRows(ctx, a.project, a.qualified_name, a) }));
     }, C.renderTrace);
 
   add('query_graph', 'Run a READ-ONLY Cypher query. Must reference $user_id and $repo_name; write clauses are rejected with 403; max 500 rows.',

@@ -97,6 +97,16 @@ test('renderTrace: renders hops first as TSV', () => {
   assert.equal(out, 'hops\tqualified_name\tlabels\tfile_path\tstart_line\n1\tx\tFunction\tx.js\t5');
 });
 
+test('renderTrace: renders directed status and ordered path', () => {
+  const out = renderTrace({ status: 'ok', hops: 1, path: [
+    { qualified_name: 'a', file_path: 'a.js', start_line: 2, end_line: 3 },
+    { qualified_name: 'b', file_path: 'b.js', start_line: 4, end_line: 5 },
+  ] });
+  assert.equal(out, 'status\tok\nhops\t1\nqualified_name\tfile_path\tstart_line\tend_line\na\ta.js\t2\t3\nb\tb.js\t4\t5');
+  assert.equal(renderTrace({ status: 'no_path', hops: null, max_hops: 2, path: [] }), 'status\tno_path\nmax_hops\t2');
+  assert.equal(renderTrace({ status: 'hop_limit', hops: null, max_hops: 1, path: [] }), 'status\thop_limit\nmax_hops\t1');
+});
+
 test('renderSearchCode: no matches returns 0 matches', () => {
   assert.equal(renderSearchCode({ matches: [] }), '0 matches');
 });
