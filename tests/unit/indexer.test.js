@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { runTool } from '../../src/mcp.js';
 import { REFS_VERSION, RELINK_TYPES } from '../../src/constants.js';
-import { indexFiles, sha256 } from '../../src/indexer.js';
+import { indexFiles, indexRepository, sha256 } from '../../src/indexer.js';
 
 // In-memory stand-in for Db: records writes so incremental behaviour can be asserted without Neo4j.
 const fakeDb = () => {
@@ -72,6 +72,51 @@ test('indexes new files, links calls across files, skips unchanged on re-run', a
   assert.equal(changed.indexed, 1);
 });
 
+test('indexes Zig grammar fixtures with imports, nested methods, ranges, and call lines', async () => {
+  const db = fakeDb();
+  const root = path.resolve('tests/fixtures/language-coverage/zig');
+  const result = await indexRepository(db, T, 'proj', root);
+  assert.equal(result.indexed, 2);
+
+  const main = db.files.get('main.zig').nodes;
+  const widget = main.find((n) => n.name === 'Widget');
+  const run = main.find((n) => n.name === 'run');
+  const start = main.find((n) => n.name === 'start');
+  const entry = main.find((n) => n.name === 'main');
+  assert.ok(widget && run && start && entry);
+  assert.equal(main.some((n) => n.name === 'helper_mod'), false);
+  assert.equal(widget.label, 'Class');
+  assert.equal(widget.start_line, 2);
+  assert.equal(widget.end_line, 7);
+  assert.equal(run.label, 'Method');
+  assert.equal(run.start_line, 3);
+  assert.equal(run.end_line, 5);
+  assert.equal(db.edges.some((e) => e.type === 'IMPORTS' && e.from === 'proj.main.zig' && e.to === 'proj.helper.zig'), true);
+  assert.ok(db.edges.some((e) => e.type === 'CALLS' && e.from === run.qualified_name && e.to === start.qualified_name && e.line === 4));
+  assert.ok(db.edges.some((e) => e.type === 'CALLS' && e.from === entry.qualified_name && e.to === 'proj.helper.helper' && e.line === 9));
+});
+
+test('indexes Objective-C grammar fixtures with imports, implementation methods, ranges, and message call lines', async () => {
+  const db = fakeDb();
+  const root = path.resolve('tests/fixtures/language-coverage/objective-c');
+  const result = await indexRepository(db, T, 'proj', root);
+  assert.equal(result.indexed, 2);
+
+  const main = db.files.get('main.m').nodes;
+  const widget = main.find((n) => n.name === 'Widget');
+  const run = main.find((n) => n.name === 'run');
+  const start = main.find((n) => n.name === 'start');
+  assert.ok(widget && run && start);
+  assert.equal(widget.label, 'Class');
+  assert.equal(widget.start_line, 2);
+  assert.equal(widget.end_line, 5);
+  assert.equal(run.label, 'Method');
+  assert.equal(run.start_line, 3);
+  assert.equal(run.end_line, 3);
+  assert.ok(db.edges.some((e) => e.type === 'IMPORTS' && e.from === 'proj.main.m' && e.to === 'proj.Helper.m'));
+  assert.ok(db.edges.some((e) => e.type === 'CALLS' && e.from === run.qualified_name && e.to === start.qualified_name && e.line === 3));
+});
+
 test('v2 receiver proof keeps only the composition-root Llm call trusted', async () => {
   const db = fakeDb();
   const files = [
@@ -126,7 +171,7 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { indexRepository, walk } from '../../src/indexer.js';
+import { walk } from '../../src/indexer.js';
 
 const pruningDb = () => {
   const db = fakeDb();

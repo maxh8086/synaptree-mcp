@@ -142,7 +142,9 @@ export function extractTree(tree, source, cfg) {
     const defSpec = cfg.defs?.[t];
     if (defSpec) {
       const name = nameOf(node);
-      if (name && !(cfg.requireBody?.includes(t) && !node.childForFieldName('body'))) {
+      const conditionalChild = typeof defSpec === 'object' && defSpec.ifChild;
+      const matchesChild = !conditionalChild || node.namedChildren.some((child) => child.type === conditionalChild);
+      if (name && matchesChild && !(cfg.requireBody?.includes(t) && !node.childForFieldName('body'))) {
         let kind = resolveKind(defSpec, node);
         const parentSym = out.symbols[stack[stack.length - 1]];
         if (kind === 'Function' && parentSym && ownerKinds.has(parentSym.kind) && parentSym.kind !== 'Type') kind = 'Method';
