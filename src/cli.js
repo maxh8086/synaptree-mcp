@@ -22,6 +22,26 @@ async function boot() {
   return { db, cfg, store, llm, tenant: { user_id: cfg.userId } };
 }
 
+async function runNotesCommand(args) {
+  const action=args[0];
+  if (!['export','import'].includes(action)) throw new Error('usage: synaptree-mcp notes <export|import> --project <project> --<output|input> <file>');
+  const flags={};
+  for(let i=1;i<args.length;i+=2) {
+    const name=args[i], value=args[i+1];
+    if (!['--project','--output','--input'].includes(name) || !value || flags[name]) throw new Error('usage: synaptree-mcp notes <export|import> --project <project> --<output|input> <file>');
+    flags[name]=value;
+  }
+  const fileFlag=action==='export'?'--output':'--input';
+  if (!flags['--project'] || !flags[fileFlag] || flags[action==='export'?'--input':'--output']) throw new Error('usage: synaptree-mcp notes <export|import> --project <project> --<output|input> <file>');
+  const [{Db}, {writeNotesBackup,readNotesBackup}]=await Promise.all([import('./db.js'),import('./note-backup.js')]);
+  const cfg=loadConfig(); const db=new Db(cfg); const tenant={user_id:cfg.userId,repo_name:flags['--project']};
+  try {
+    await db.init();
+    const result=action==='export' ? await writeNotesBackup(db,tenant,flags['--output']) : await readNotesBackup(db,tenant,flags['--input']);
+    process.stdout.write(`${JSON.stringify(result,null,2)}\n`);
+  } finally { await db.driver.close(); }
+}
+
 const mode = process.argv[2] === '--stdio' ? 'stdio' : process.argv[2] ?? 'serve';
 
 async function runGuard() {
@@ -86,7 +106,9 @@ async function startBackgroundWatch(ctx) {
   }
 }
 
-if (mode === 'guard') {
+if (mode === 'notes') {
+  await runNotesCommand(process.argv.slice(3)).catch((err)=>{ console.error(err.message); process.exitCode=2; });
+} else if (mode === 'guard') {
   await runGuard();
 } else if (mode === 'stdio') {
   const { StdioServerTransport } = await import('@modelcontextprotocol/sdk/server/stdio.js');
@@ -102,6 +124,6 @@ if (mode === 'guard') {
     console.error(`synaptree-mcp listening on http://${ctx.cfg.host}:${ctx.cfg.port} (UI: /ui, MCP SSE: /sse, data: ${path.resolve(ctx.cfg.dataDir)})`);
   });
 } else {
-  console.error('usage: synaptree-mcp [serve | --stdio]');
+  console.error('usage: synaptree-mcp [serve | --stdio | notes export|import]');
   process.exit(2);
 }
