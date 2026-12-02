@@ -7,7 +7,7 @@ const NODE_FETCH = 'AS qualified_name';
 const EDGE_FETCH = 'AS `from`';
 
 // Fake db: answers the count queries and the two fetch queries; records every call.
-function fakeCtx({ nodes = 0, edges = 0, nodeRows = [], edgeRows = [] } = {}) {
+function fakeCtx({ nodes = 0, edges = 0, nodeRows = [], edgeRows = [], projects = {} } = {}) {
   const calls = [];
   const db = {
     async run(cy, params) {
@@ -19,7 +19,8 @@ function fakeCtx({ nodes = 0, edges = 0, nodeRows = [], edgeRows = [] } = {}) {
       return [];
     },
   };
-  return { ctx: { db, tenant: { user_id: 'u1' } }, calls };
+  const store = { get: (k, d) => (k === 'projects' ? projects : d) };
+  return { ctx: { db, store, tenant: { user_id: 'u1' } }, calls };
 }
 const fetches = (calls) => calls.filter((c) => c.cy.includes(NODE_FETCH) || c.cy.includes(EDGE_FETCH));
 
@@ -110,6 +111,14 @@ test('rows are projected, dangling edges dropped and output sorted', async () =>
   assert.deepEqual(out.edges, [{ from: 'p.b', to: 'p.a', type: 'CALLS', line: 5, ambiguous: false, observed: false }]);
   assert.equal(calls.find((c) => c.cy.includes(NODE_FETCH)).params.nodeLimit, 2001);
   assert.equal(calls.find((c) => c.cy.includes(EDGE_FETCH)).params.edgeLimit, 5001);
+  assert.deepEqual(out.index, { sha: null, indexed_at: null });
+});
+
+test('the index identity comes from the project meta: index_sha and last_sync', async () => {
+  const projects = { 'u1/p': { root: '/repo', index_sha: 'abcdef1234567890', last_sync: 1700000000000 } };
+  const { ctx } = fakeCtx({ nodes: 0, edges: 0, projects });
+  const out = await loadHtmlGraph(ctx, { project: 'p' });
+  assert.deepEqual(out.index, { sha: 'abcdef1234567890', indexed_at: 1700000000000 });
 });
 
 test('loadProjectGraph keeps the export_graph reads and drops dangling edges', async () => {

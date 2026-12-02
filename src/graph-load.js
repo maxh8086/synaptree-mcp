@@ -2,6 +2,7 @@
 import { ROOT_LABEL, NODE_LABELS, assertEdge } from './constants.js';
 import { HttpError } from './http-error.js';
 import { checkCaps, projectGraph, resolveLimits } from './html-export.js';
+import { meta } from './refresh.js';
 
 export const CALL_FLOW_EDGES = ['CALLS', 'CALL_REFERENCE', 'USAGE', 'IMPLEMENTS', 'INHERITS', 'USES_TYPE'];
 const LANGUAGE_RE = /^[A-Za-z0-9+#._-]{1,40}$/;
@@ -92,5 +93,19 @@ export async function loadHtmlGraph(ctx, args = {}) {
   }));
   const names = new Set(nodes.map((n) => n.qualified_name));
   const edges = edgeRows.filter((e) => names.has(e.from) && names.has(e.to));
-  return projectGraph(nodes, edges);
+  const m = meta(ctx, project);
+  return { ...projectGraph(nodes, edges), index: { sha: m.index_sha ?? null, indexed_at: m.last_sync ?? null } };
 }
+
+// Export arguments from query-string or MCP input (edge_types as a comma list or an array). Shared by the route and export_html.
+export function htmlExportArgs(input = {}) {
+  const list = (v) => (v === undefined || v === '' ? undefined : Array.isArray(v) ? v : String(v).split(',').map((t) => t.trim()).filter(Boolean));
+  const num = (v) => (v === undefined || v === '' ? undefined : Number(v));
+  return {
+    project: input.project, folder: input.folder || undefined, file: input.file || undefined, language: input.language || undefined,
+    edge_types: list(input.edge_types), limits: { maxNodes: num(input.max_nodes), maxEdges: num(input.max_edges) },
+  };
+}
+
+// Download name: the project with every character outside [A-Za-z0-9._-] replaced by "_".
+export const htmlFilename = (project) => `${String(project).replace(/[^A-Za-z0-9._-]/g, '_')}-graph.html`;

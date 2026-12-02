@@ -122,6 +122,13 @@
     return null;
   }
 
+  // The index identity from the data block, shown as text: "Index " plus the first 7 characters of the sha.
+  function showIndex(info) {
+    const el = document.getElementById('index');
+    const sha = typeof info?.sha === 'string' ? info.sha : '';
+    if (el) el.textContent = sha ? `Index ${sha.slice(0, 7)}` : '';
+  }
+
   function renderList() {
     const list = document.getElementById('list');
     const status = document.getElementById('status');
@@ -271,7 +278,9 @@
   globalThis.__synaptreeViewer = { buildIndex, search, groupByFile, neighbors, MAX_DRAWN_EDGES };
 
   if (typeof document !== 'undefined' && document.getElementById('data')) {
-    state.index = buildIndex(JSON.parse(document.getElementById('data').textContent));
+    const data = JSON.parse(document.getElementById('data').textContent);
+    state.index = buildIndex(data);
+    showIndex(data.index);
     document.getElementById('list').addEventListener('click', onListClick);
     document.getElementById('detail').addEventListener('click', onDetailClick);
     document.getElementById('q').addEventListener('input', onSearch);

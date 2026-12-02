@@ -159,8 +159,9 @@ function mount(html) {
   const status = make('p', 'status');
   const list = make('nav', 'list');
   const detail = make('section', 'detail');
+  const index = make('span', 'index');
   vm.runInNewContext(CODE_RE.exec(html)[1], { document });
-  return { ...fake, q, status, list, detail };
+  return { ...fake, q, status, list, detail, index };
 }
 
 function walk(root, fn) {
@@ -179,9 +180,16 @@ function findTag(root, tag) {
 
 test('buildHtml exposes the containers the viewer uses and the default viewer source', () => {
   const html = buildHtml({ project: 'p', nodes: [], edges: [], limits: L });
-  for (const id of ['data', 'q', 'status', 'list', 'detail']) assert.match(html, new RegExp(`id="${id}"`));
-  assert.equal(CODE_RE.exec(html)[1], loadViewerSource());
+  for (const id of ['data', 'q', 'status', 'list', 'detail', 'index']) assert.match(html, new RegExp(`id="${id}"`));
+  assert.equal(CODE_RE.exec(html)[1], loadViewerSource().replace(/\r\n?/g, '\n'));
   assert.equal(loadViewerSource(), SRC);
+});
+
+test('the viewer banner shows the short index sha from the data block, and nothing when absent', () => {
+  const withSha = buildHtml({ project: 'p', nodes: [], edges: [], limits: L, viewerSource: SRC, index: { sha: 'abcdef1234567890', indexed_at: null } });
+  assert.equal(mount(withSha).index.textContent, 'Index abcdef1');
+  const without = buildHtml({ project: 'p', nodes: [], edges: [], limits: L, viewerSource: SRC });
+  assert.equal(mount(without).index.textContent, '');
 });
 
 test('the real inline script renders hostile data as text only and selection renders the panel', () => {

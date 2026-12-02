@@ -116,6 +116,17 @@ test('empty graph still has exactly one executable script', () => {
   assert.ok(html.includes(sha(VIEWER)));
 });
 
+test('the index identity is in the data block, defaults to nulls and keeps the bytes deterministic', () => {
+  const block = (html) => JSON.parse(/<script type="application\/json" id="data">([\s\S]*?)<\/script>/.exec(html)[1]);
+  const index = { sha: 'abcdef1234567890', indexed_at: 1700000000000 };
+  const opts = { project: 'p', nodes: [node('p.a')], edges: [], limits: L, viewerSource: VIEWER };
+  const html = buildHtml({ ...opts, index });
+  assert.deepEqual(block(html).index, index);
+  assert.ok(html.includes('abcdef1234567890'));
+  assert.equal(buildHtml({ ...opts, index }), html);
+  assert.deepEqual(block(buildHtml(opts)).index, { sha: null, indexed_at: null });
+});
+
 test('checkCaps throws the HttpError class that tools.js gets through refresh.js', () => {
   assert.throws(() => checkCaps({ nodes: 2001, edges: 0 }, L), (e) => e instanceof HttpError && e.status === 413);
   // refresh.js is not imported here (it pulls the indexer); its re-export is checked statically.
@@ -123,4 +134,12 @@ test('checkCaps throws the HttpError class that tools.js gets through refresh.js
   assert.match(read('../../src/refresh.js'), /import \{ HttpError \} from '\.\/http-error\.js';\s*export \{ HttpError \};/);
   assert.match(read('../../src/tools.js'), /import \{[^}]*\bHttpError\b[^}]*\} from '\.\/refresh\.js'/);
   assert.doesNotMatch(read('../../src/http-error.js'), /^import /m);
+});
+
+test('a CRLF viewer source is hashed in the LF form the browser sees and emits the same bytes as LF', () => {
+  const lf = 'let a = 1;\nlet b = 2;\n';
+  const html = buildHtml({ project: 'p', nodes: [], edges: [], viewerSource: lf.replace(/\n/g, '\r\n') });
+  assert.equal(html, buildHtml({ project: 'p', nodes: [], edges: [], viewerSource: lf }));
+  assert.ok(!html.includes('\r'));
+  assert.ok(html.includes(`'sha256-${sha(lf)}'`));
 });

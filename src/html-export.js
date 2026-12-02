@@ -80,14 +80,16 @@ const STYLE = ':root{--fg:#1b1b1b;--bg:#fff;--muted:#555;--line:#888;--warn:#b26
   + 'svg.graph rect{fill:none;stroke:var(--accent)}svg.graph text{fill:var(--fg)}'
   + ':focus-visible{outline:2px solid var(--accent)}';
 
-export function buildHtml({ project, nodes, edges, limits, viewerSource = loadViewerSource() }) {
+export function buildHtml({ project, nodes, edges, limits, index, viewerSource: rawViewer = loadViewerSource() }) {
   if (typeof project !== 'string') throw new TypeError('project must be a string');
-  if (typeof viewerSource !== 'string') throw new TypeError('viewerSource must be a string');
+  if (typeof rawViewer !== 'string') throw new TypeError('viewerSource must be a string');
+  // Browsers turn CR and CRLF into LF inside script text before the CSP hash check, so hash that form (Windows checkouts have CRLF).
+  const viewerSource = rawViewer.replace(/\r\n?/g, '\n');
   if (/<\/script/i.test(viewerSource)) throw new Error('viewerSource must not contain </script');
   const L = resolveLimits(limits);
   const graph = projectGraph(nodes, edges);
   checkCaps({ nodes: graph.nodes.length, edges: graph.edges.length }, L);
-  const payload = { format: FORMAT, project, nodes: graph.nodes, edges: graph.edges };
+  const payload = { format: FORMAT, project, index: { sha: index?.sha ?? null, indexed_at: index?.indexed_at ?? null }, nodes: graph.nodes, edges: graph.edges };
   const hash = crypto.createHash('sha256').update(viewerSource, 'utf8').digest('base64');
   const title = esc(`Synaptree snapshot: ${project}`);
   const html = [
@@ -100,7 +102,7 @@ export function buildHtml({ project, nodes, edges, limits, viewerSource = loadVi
     `<style>${STYLE}</style>`,
     '</head><body>',
     `<h1>${title}</h1>`,
-    '<p class="banner">Read-only snapshot of a code graph. It contains file paths and symbol names and cannot be imported.</p>',
+    '<p class="banner">Read-only snapshot of a code graph. It contains file paths and symbol names and cannot be imported. <span id="index"></span></p>',
     '<main id="app">',
     '<label for="q">Search symbols</label>',
     '<input id="q" type="search" autocomplete="off" spellcheck="false">',

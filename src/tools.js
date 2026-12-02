@@ -33,7 +33,8 @@ import { buildNoteProjection, decodeNoteCursor, encodeNoteCursor, listRepository
 import { noteGraphResult } from './note-graph.js';
 import { enrichSymbolLinks, lookupNoteSymbols } from './note-symbols.js';
 import { callTrustOf } from './edge-evidence.js';
-import { loadProjectGraph } from './graph-load.js';
+import { loadProjectGraph, loadHtmlGraph, htmlExportArgs, htmlFilename } from './graph-load.js';
+import { buildHtml } from './html-export.js';
 
 const ASK_FLOW_EDGES = ['CALLS', 'CALL_REFERENCE', 'USAGE', 'IMPLEMENTS', 'INHERITS', 'USES_TYPE', 'IMPORTS'];
 const ASK_FLOW_LIMITS = Object.freeze({ edgeFanout: 16, paths: 32, bytes: 32 * 1024, timeoutMs: 5000 });
@@ -999,6 +1000,25 @@ export function buildTools() {
           document_truncated, document_format, document_status, document_skip_reason, document_extraction_version, document_only, page, ...rest } = x.p;
           return { ...rest, label: x.l.find((l) => NODE_LABELS.includes(l)) ?? 'Function' }; }),
         edges: edges.map((e) => ({ ...e, lines: e.lines?.map(Number) ?? null })), annotations: ctx.store.get('annotations', {})[pkey(ctx, a.project)] ?? {},
+      };
+    });
+
+  // Deferred (not in CORE_TOOLS). Builds the snapshot to measure it but never returns the HTML; the route serves the file.
+  add('export_html', 'Build the single-file HTML snapshot of a project graph (read-only). Returns the filename, node and edge counts, byte size, the index identity and the HTTP route that downloads the file. The HTML itself is not returned (up to 5 MB); open the route to download it.',
+    { project, folder: z.string().optional(), file: z.string().optional(), language: z.string().optional(),
+      edge_types: z.array(z.string()).max(30).optional(), max_nodes: z.number().int().min(0).max(2000).optional(), max_edges: z.number().int().min(0).max(5000).optional() },
+    async (ctx, a) => {
+      const args = htmlExportArgs(a);
+      const graph = await readyGraphRead(ctx, a.project, () => loadHtmlGraph(ctx, args));
+      const html = buildHtml({ project: a.project, nodes: graph.nodes, edges: graph.edges, index: graph.index, limits: args.limits });
+      const query = new URLSearchParams();
+      for (const [k, v] of [['project', a.project], ['folder', a.folder], ['file', a.file], ['language', a.language],
+        ['edge_types', a.edge_types?.join(',')], ['max_nodes', a.max_nodes], ['max_edges', a.max_edges]]) {
+        if (v !== undefined && v !== '') query.set(k, String(v));
+      }
+      return {
+        filename: htmlFilename(a.project), stats: { nodes: graph.nodes.length, edges: graph.edges.length, bytes: Buffer.byteLength(html, 'utf8') },
+        index: graph.index, route: `/api/v1/export/html?${query}`, note: 'HTML is delivered by the HTTP route; open the route URL to download',
       };
     });
 
