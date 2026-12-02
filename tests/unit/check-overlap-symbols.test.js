@@ -331,7 +331,7 @@ test('a failed blob read is read_failed: unknown', async (t) => {
   assert.equal(out.pairs[0].risk, 'unknown');
 });
 
-test('a symlink or submodule mode is not_regular and does not change risk', async (t) => {
+test('a symlink mode on a supported path is not_regular and does not change risk', async (t) => {
   const { root, branch } = await repo(t, { 'src/calc.js': CALC });
   await branch('nr-a', 'main', { 'src/calc.js': replaceOnce(CALC, 'return items.length;', 'return 1;') });
   await branch('nr-b', 'main', { 'src/calc.js': `// sums items\n${CALC}` });
@@ -350,6 +350,51 @@ test('a binary shared file is binary and does not change risk', async (t) => {
   const out = await checkOverlap(ctxFor(root), { project: 'p', refs: ['bin-a', 'bin-b'] });
   assert.deepEqual(out.pairs[0].symbols_not_compared, [{ file: 'src/bin.js', reason: 'binary' }]);
   assert.equal(out.pairs[0].risk, 'low');
+});
+
+test('a shared binary file with an unsupported extension is binary, not unsupported_language, and does not change risk', async (t) => {
+  const png = (fill) => `\u0000PNG\u0000\u0001${fill}\n`;
+  const { root, branch } = await repo(t, { 'img/logo ü.png': png('a') });
+  await branch('png-a', 'main', { 'img/logo ü.png': png('x') });
+  await branch('png-b', 'main', { 'img/logo ü.png': png('x') });
+  const out = await checkOverlap(ctxFor(root), { project: 'p', refs: ['png-a', 'png-b'] });
+  const p = out.pairs[0];
+  assert.deepEqual(p.symbols_not_compared, [{ file: 'img/logo ü.png', reason: 'binary' }]);
+  assert.equal(p.risk, 'low');
+  assert.equal(p.risk_reason, 'shared_file');
+});
+
+// A gitlink (mode 160000) needs no real submodule: update-index records the commit id and nothing is checked out.
+async function gitlinks(root, from, name, entries) {
+  await git(root, ['checkout', '-q', '-B', name, from]);
+  for (const [file, sha] of entries) await git(root, ['update-index', '--add', '--cacheinfo', `160000,${sha},${file}`]);
+  await git(root, ['commit', '-qm', name]);
+}
+
+test('a shared submodule is submodule for a supported and an unsupported path, and does not make the pair unknown', async (t) => {
+  const { root } = await repo(t, { 'src/calc.js': CALC });
+  const pin = (c) => c.repeat(40);
+  await gitlinks(root, 'main', 'sub-base', [['deps/core.js', pin('1')], ['deps/tool', pin('1')]]);
+  await gitlinks(root, 'sub-base', 'sub-a', [['deps/core.js', pin('2')], ['deps/tool', pin('2')]]);
+  await gitlinks(root, 'sub-base', 'sub-b', [['deps/core.js', pin('3')], ['deps/tool', pin('3')]]);
+  const out = await checkOverlap(ctxFor(root), { project: 'p', refs: ['sub-a', 'sub-b'] });
+  const p = out.pairs[0];
+  assert.deepEqual(p.symbols_not_compared, [{ file: 'deps/core.js', reason: 'submodule' }, { file: 'deps/tool', reason: 'submodule' }]);
+  assert.notEqual(p.risk, 'unknown');
+  assert.notEqual(p.risk_reason, 'symbols_not_compared');
+});
+
+test('a failed binary classification is read_failed for a supported path and unsupported_language for others', async (t) => {
+  const { root, branch } = await repo(t, { 'src/calc.js': CALC, 'docs.txt': 'doc\n' });
+  await branch('cf-a', 'main', { 'src/calc.js': replaceOnce(CALC, 'return items.length;', 'return 1;'), 'docs.txt': 'doc same\n' });
+  await branch('cf-b', 'main', { 'src/calc.js': `// sums items\n${CALC}`, 'docs.txt': 'doc same\n' });
+  const gitImpl = recordingGit({ calls: [], tempDirs: [] }, async (args) => (args[0] === 'diff' && args.includes('--numstat')
+    ? { code: 1, stdout: '', stderr: 'boom' } : null));
+  const out = await checkOverlap(ctxFor(root), { project: 'p', refs: ['cf-a', 'cf-b'] }, { gitRaw: gitImpl });
+  const p = out.pairs[0];
+  assert.deepEqual(p.symbols_not_compared, [{ file: 'docs.txt', reason: 'unsupported_language' }, { file: 'src/calc.js', reason: 'read_failed' }]);
+  assert.equal(p.risk, 'unknown');
+  assert.equal(p.risk_reason, 'symbols_not_compared');
 });
 
 test('a legacy merge-tree keeps the symbol finding and the pair stays unknown', async (t) => {
