@@ -9,11 +9,13 @@ import { DEFAULT_IGNORE_DIRS, REFS_VERSION, currentRefs } from './constants.js';
 import { ignoredPaths } from './gitignore.js';
 import { DOCUMENT_EXTRACTION_VERSION, documentScope } from './document.js';
 import { extractPdf } from './pdf-extract.js';
+import { IMAGE_EXTRACTION_VERSION, IMAGE_LIMITS, createOcrSession, isImageFile, newImageRun, recogniseImage, resolveOcrPackages, startTesseract } from './image-ocr.js';
 
 const MAX_BYTES = 1_000_000;
 export const sha256 = (s) => crypto.createHash('sha256').update(s).digest('hex');
 
 const isPdf = (rel) => path.extname(rel).toLowerCase() === '.pdf';
+const imageDocumentLabel = 'image text';
 const isMarkdown = (rel) => ['.md', '.markdown'].includes(path.extname(rel).toLowerCase());
 const hasPdfPayload = (entry) => entry?.bytes instanceof Uint8Array || typeof entry?.documentSkip === 'string';
 const documentVersionNeeded = (entry) => isPdf(entry.rel) ? hasPdfPayload(entry)
@@ -26,22 +28,24 @@ export function documentResourceRoot(project, rel, kind) {
   return namespace;
 }
 
-export async function readPdfFile(full) {
+// One bounded binary reader for PDFs and images. Bytes above `maxBytes` are never read; they hash by stat only.
+export async function readBoundedFile(full, { maxBytes = MAX_BYTES, label = 'PDF' } = {}) {
   const handle = await fs.open(full, 'r');
   try {
     const snapshot = (stat) => ({ size: stat.size, mtimeNs: stat.mtimeNs, ctimeNs: stat.ctimeNs, dev: stat.dev, ino: stat.ino });
     const sameSnapshot = (left, right) => left.size === right.size && left.mtimeNs === right.mtimeNs
       && left.ctimeNs === right.ctimeNs && left.dev === right.dev && left.ino === right.ino;
+    const changed = () => new Error(`${label} changed while being read`);
     const beforeStat = await handle.stat({ bigint: true });
     const before = snapshot(beforeStat);
     const verifyStable = async () => {
       const after = snapshot(await handle.stat({ bigint: true }));
       let currentPath;
       try { currentPath = snapshot(await fs.stat(full, { bigint: true })); }
-      catch { throw new Error('PDF changed while being read'); }
-      if (!sameSnapshot(before, after) || !sameSnapshot(before, currentPath)) throw new Error('PDF changed while being read');
+      catch { throw changed(); }
+      if (!sameSnapshot(before, after) || !sameSnapshot(before, currentPath)) throw changed();
     };
-    if (before.size > BigInt(MAX_BYTES)) {
+    if (before.size > BigInt(maxBytes)) {
       await verifyStable();
       return { oversize: true, hash: `oversize:${sha256(`${before.size}\0${before.mtimeNs}\0${before.ctimeNs}\0${before.dev}\0${before.ino}`)}` };
     }
@@ -50,19 +54,22 @@ export async function readPdfFile(full) {
     let offset = 0;
     while (offset < expectedBytes) {
       const { bytesRead } = await handle.read(bytes, offset, expectedBytes - offset, offset);
-      if (bytesRead <= 0) throw new Error('PDF changed while being read');
+      if (bytesRead <= 0) throw changed();
       offset += bytesRead;
     }
     await verifyStable();
-    if (offset !== expectedBytes) throw new Error('PDF changed while being read');
+    if (offset !== expectedBytes) throw changed();
     return { bytes, hash: sha256(bytes), oversize: false };
   } finally { await handle.close(); }
 }
 
+export const readPdfFile = (full) => readBoundedFile(full, { maxBytes: MAX_BYTES, label: 'PDF' });
+export const readImageFile = (full) => readBoundedFile(full, { maxBytes: IMAGE_LIMITS.maxBytes, label: 'Image' });
+
 // Read-only walk: never writes into the repo being indexed. Skips gitignored entries (nested repositories use their
 // own rules) and configured ignores: a bare directory name (matched anywhere) or a root-relative path such as
 // ".claude/worktrees". Directories holding a `.git` *file* (linked worktrees, submodules) are skipped.
-export async function* walk(root, ignore = DEFAULT_IGNORE_DIRS, onError, { includePdf = false } = {}) {
+export async function* walk(root, ignore = DEFAULT_IGNORE_DIRS, onError, { includePdf = false, includeImages = false } = {}) {
   root = path.resolve(root);
   const ignored = await ignoredPaths(root);
   const names = new Set(ignore.filter((i) => !i.includes('/')));
@@ -85,9 +92,11 @@ export async function* walk(root, ignore = DEFAULT_IGNORE_DIRS, onError, { inclu
         if (paths.size && paths.has(path.relative(root, full).split(path.sep).join('/'))) continue;
         try { if ((await fs.stat(path.join(full, '.git'))).isDirectory()) for (const p of await ignoredPaths(full)) ignored.add(p); } catch {}
         stack.push(full);
-      } else if (e.isFile() && !ignored.has(full)
-        && !(includePdf && isPdf(e.name) && (names.has(e.name) || paths.has(path.relative(root, full).split(path.sep).join('/'))))
-        && (langForFile(e.name) || (includePdf && isPdf(e.name)))) yield full;
+      } else if (e.isFile() && !ignored.has(full)) {
+        const binary = (includePdf && isPdf(e.name)) || (includeImages && isImageFile(e.name));
+        const ignoredBinary = binary && (names.has(e.name) || paths.has(path.relative(root, full).split(path.sep).join('/')));
+        if (!ignoredBinary && (binary || langForFile(e.name))) yield full;
+      }
     }
   }
 }
@@ -140,6 +149,15 @@ function buildLinks(files, names) {
   return edges;
 }
 
+// Decides whether an image entry needs work. Unchanged images with a current record are kept; on an implicit refresh
+// only changed images are touched (they become pending); explicit runs recognise pending, stale and changed images.
+export function imageNeedsWork(entry, known, image, force) {
+  if (force) return true;
+  const unchanged = known.get(entry.rel) === entry.hash;
+  const current = (image?.versions?.get(entry.rel) ?? null) === IMAGE_EXTRACTION_VERSION;
+  return !(unchanged && (current || !image?.explicit));
+}
+
 function enqueueChanges(db, t, project, files, removals, opts = {}) {
   return runProject(t, async () => {
     const [known, documentVersions] = await Promise.all([
@@ -163,7 +181,8 @@ async function withIndexWriter(db, t, work, meta = null) {
     const changed = !!meta.opts.force || meta.removals.some((p) => known.has(p)) || meta.files.some((f) => {
       const hash = f.hash ?? sha256(f.source ?? JSON.stringify(f.ast));
       return known.get(f.rel) !== hash || stale.has(f.rel) ||
-        (documentVersionNeeded(f) && documentVersions.get(f.rel) !== DOCUMENT_EXTRACTION_VERSION);
+        (documentVersionNeeded(f) && documentVersions.get(f.rel) !== DOCUMENT_EXTRACTION_VERSION) ||
+        (f.image === true && imageNeedsWork({ rel: f.rel, hash }, known, meta.image, meta.opts.force));
     });
     if (!changed) {
       try { await db.indexReadState(t); return meta.emptyResult; } catch { /* v1, failed, or absent state needs a rebuild */ }
@@ -190,7 +209,46 @@ export function indexFiles(db, t, project, files, opts) {
   return enqueueChanges(db, t, project, files, [], opts);
 }
 
-async function applyChanges(db, t, project, files, removals, { force, grammarsDir, embed, maxSource = 8192, prune, writerToken, pdfExtractor = extractPdf }, known, documentVersions) {
+// One image: recognition (explicit runs only), then one File node with at most one document-only Resource.
+// Pending outcomes never replace text the record already has and was recognised with the current version.
+async function applyImage(db, t, project, entry, { image, known, writerToken }, stats, built) {
+  const { rel, hash } = entry;
+  const unchanged = known.get(rel) === hash;
+  const version = image?.versions?.get(rel) ?? null;
+  let outcome;
+  if (entry.imageSkip) outcome = { status: 'skipped', reason: entry.imageSkip };
+  else if (!image?.explicit) outcome = { status: 'pending', reason: 'implicit_refresh' };
+  else outcome = await recogniseImage(entry.bytes, { session: image.session ?? null, run: image.run, limits: image.limits });
+  if (outcome.status === 'pending' && unchanged && version === IMAGE_EXTRACTION_VERSION) { stats.skipped++; return; }
+  const skipped = outcome.status === 'pending' || outcome.status === 'skipped';
+  const symbols = outcome.status === 'indexed' ? [{ name: imageDocumentLabel, kind: 'Resource', parent: -1,
+    documentContent: outcome.text, documentTokenContent: outcome.tokenText, documentTruncated: outcome.truncated,
+    documentOnly: true, documentFormat: 'image' }] : [];
+  const f = buildFile(project, rel, { symbols, imports: [], refs: [], routes: [] }, { lang: 'image', documentRoot: documentResourceRoot(project, rel, 'image') });
+  const file = f.nodes.find((n) => n.label === 'File');
+  file.sha256 = hash;
+  file.document_only = true;
+  file.document_status = skipped ? 'skipped' : 'indexed';
+  if (skipped) file.document_skip_reason = outcome.reason;
+  // Pending records carry no version, so the next explicit run recognises them again.
+  if (outcome.status !== 'pending') file.image_extraction_version = IMAGE_EXTRACTION_VERSION;
+  file.refs = JSON.stringify({ v: REFS_VERSION, pending: f.pending, imports: f.imports, trustedReceivers: [] });
+  if (outcome.status === 'indexed') {
+    const scope = documentScope(t.user_id, project);
+    for (const node of f.nodes) if (node.label === 'Resource' && node.document_format === 'image') node.document_scope = scope;
+  }
+  await db.replaceFile(t, rel, f.nodes, f.edges, writerToken);
+  built.push(f);
+  stats.indexed++;
+  if (outcome.status === 'indexed') stats.images_indexed = (stats.images_indexed ?? 0) + 1;
+  if (skipped) {
+    stats.images_skipped = (stats.images_skipped ?? 0) + 1;
+    stats.images_skipped_by_reason ??= {};
+    stats.images_skipped_by_reason[outcome.reason] = (stats.images_skipped_by_reason[outcome.reason] ?? 0) + 1;
+  }
+}
+
+async function applyChanges(db, t, project, files, removals, { force, grammarsDir, embed, maxSource = 8192, prune, writerToken, pdfExtractor = extractPdf, image }, known, documentVersions) {
   known ??= files.length || removals.length ? await db.fileHashes(t) : new Map();
   documentVersions ??= await db.documentVersions?.(t) ?? new Map();
   const stale = !force && files.length ? await db.staleRefs(t) : new Set();
@@ -207,6 +265,13 @@ async function applyChanges(db, t, project, files, removals, { force, grammarsDi
   for (const entry of files) {
     const { rel, source, ast, hash: given } = entry;
     const hash = given ?? sha256(source ?? JSON.stringify(ast));
+    // Images have their own gate: the generic skip below would hide explicit retries of pending records.
+    if (entry.image === true) {
+      if (!imageNeedsWork({ rel, hash }, known, image, force)) { stats.skipped++; continue; }
+      try { await applyImage(db, t, project, { ...entry, hash }, { image, known, writerToken }, stats, built); }
+      catch (err) { stats.failed++; stats.errors.push(`${rel}: ${err.message}`.slice(0, 200)); }
+      continue;
+    }
     const documentVersionOld = documentVersionNeeded(entry) && documentVersions.get(rel) !== DOCUMENT_EXTRACTION_VERSION;
     if (!force && known.get(rel) === hash && !stale.has(rel) && !documentVersionOld) { stats.skipped++; continue; }
     try {
@@ -291,40 +356,77 @@ export function indexRepository(db, t, project, root, opts = {}) {
 }
 
 async function indexDisk(db, t, project, root, opts) {
+  // Image switch off: images are listed (so an image-only root still counts as walked) but never read, and their
+  // records are removed. Recognition exists only for explicit runs; implicit refreshes never start a worker.
+  const imageOn = !!opts.imageOcr;
+  const explicit = !!opts.recogniseImages;
   const files = [];
+  const images = [];
   let listed = 0, readErrors = 0, firstError;
   const onError = (rel, err) => {
     readErrors++;
     firstError ??= `${rel}: ${err.message}`;
   };
-  for await (const full of walk(root, opts.ignore, onError, { includePdf: true })) {
-    listed++;
-    const rel = path.relative(root, full).split(path.sep).join('/');
-    try {
-      if (isPdf(rel)) {
-        const result = await readPdfFile(full);
-        files.push({ rel, hash: result.hash, bytes: result.bytes, documentSkip: result.oversize ? 'oversize' : null });
-        continue;
-      }
-      if ((await fs.stat(full)).size > MAX_BYTES) continue;
-      files.push({ rel, source: await fs.readFile(full, 'utf8'), sourceFromDisk: true });
-    } catch (err) { onError(rel, err); }
-  }
   const known = await db.fileHashes(t);
   const documentVersions = await db.documentVersions?.(t) ?? new Map();
-  const emptyUnregisteredWalk = !listed && known.size > 0 && !opts.sameRegisteredRoot;
-  let reason;
-  if (readErrors || emptyUnregisteredWalk) {
-    reason = readErrors ? `${readErrors} read error${readErrors === 1 ? '' : 's'} (${firstError})` : `no files found, but the index has ${known.size}`;
+  const imageVersions = await db.imageVersions?.(t) ?? new Map();
+  const limits = { ...IMAGE_LIMITS, ...(opts.ocr?.limits ?? {}) };
+  let session = null;
+  let ocrUnavailable = null;
+  if (imageOn && explicit) {
+    if (opts.ocr?.start) session = createOcrSession({ start: opts.ocr.start, limits });
+    else {
+      const resolved = resolveOcrPackages();
+      if (resolved.ok) session = createOcrSession({ start: () => startTesseract(resolved.paths), limits });
+      else ocrUnavailable = resolved.missing;
+    }
   }
-  const present = new Set(files.map((f) => f.rel));
-  const removals = readErrors || emptyUnregisteredWalk ? [] : [...known.keys()].filter((p) => !present.has(p)
-    && (listed > 0 || isMarkdown(p) || isPdf(p)));
-  const work = (writerToken) => applyChanges(db, t, project, files, removals, { ...opts, writerToken, prune: !reason }, known, documentVersions);
-  const meta = { files, removals, known, documentVersions, opts, incomplete: reason, emptyResult: { indexed: 0, skipped: files.length, failed: 0, errors: [], removed: 0, files: files.length, documents_skipped: 0, documents_skipped_by_reason: {} } };
-  const stats = await withIndexWriter(db, t, work, meta);
-  stats.documents_skipped ??= 0;
-  stats.documents_skipped_by_reason ??= {};
-  if (reason) stats.not_removed = (`nothing deleted: ${reason}`).slice(0, 200);
-  return { ...stats, removed: removals.length, files: files.length };
+  const image = { versions: imageVersions, session, explicit, limits };
+  try {
+    for await (const full of walk(root, opts.ignore, onError, { includePdf: true, includeImages: true })) {
+      listed++;
+      const rel = path.relative(root, full).split(path.sep).join('/');
+      try {
+        if (isPdf(rel)) {
+          const result = await readPdfFile(full);
+          files.push({ rel, hash: result.hash, bytes: result.bytes, documentSkip: result.oversize ? 'oversize' : null });
+          continue;
+        }
+        if (isImageFile(rel)) {
+          if (!imageOn) continue;
+          // Every image is hashed; bytes are kept only for those an explicit run will recognise.
+          const result = await readImageFile(full);
+          const entry = { rel, hash: result.hash, image: true, imageSkip: result.oversize ? 'oversize' : null };
+          if (!result.oversize && imageNeedsWork(entry, known, image, opts.force)) entry.bytes = explicit ? result.bytes : undefined;
+          images.push(entry);
+          continue;
+        }
+        if ((await fs.stat(full)).size > MAX_BYTES) continue;
+        files.push({ rel, source: await fs.readFile(full, 'utf8'), sourceFromDisk: true });
+      } catch (err) { onError(rel, err); }
+    }
+    images.sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0));
+    files.push(...images);
+    const emptyUnregisteredWalk = !listed && known.size > 0 && !opts.sameRegisteredRoot;
+    let reason;
+    if (readErrors || emptyUnregisteredWalk) {
+      reason = readErrors ? `${readErrors} read error${readErrors === 1 ? '' : 's'} (${firstError})` : `no files found, but the index has ${known.size}`;
+    }
+    const present = new Set(files.map((f) => f.rel));
+    const removals = readErrors || emptyUnregisteredWalk ? [] : [...known.keys()].filter((p) => !present.has(p)
+      && (listed > 0 || isMarkdown(p) || isPdf(p) || isImageFile(p)));
+    const work = (writerToken) => applyChanges(db, t, project, files, removals, { ...opts, writerToken, prune: !reason, image: { ...image, run: newImageRun() } }, known, documentVersions);
+    const meta = { files, removals, known, documentVersions, opts, image, incomplete: reason, emptyResult: { indexed: 0, skipped: files.length, failed: 0, errors: [], removed: 0, files: files.length, documents_skipped: 0, documents_skipped_by_reason: {} } };
+    const stats = await withIndexWriter(db, t, work, meta);
+    stats.documents_skipped ??= 0;
+    stats.documents_skipped_by_reason ??= {};
+    stats.images_indexed ??= 0;
+    stats.images_skipped ??= 0;
+    stats.images_skipped_by_reason ??= {};
+    if (ocrUnavailable) stats.ocr_unavailable = { missing: ocrUnavailable };
+    if (reason) stats.not_removed = (`nothing deleted: ${reason}`).slice(0, 200);
+    return { ...stats, removed: removals.length, files: files.length };
+  } finally {
+    await session?.close();
+  }
 }

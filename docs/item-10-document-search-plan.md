@@ -71,6 +71,14 @@ For each result, locate the first query token in query order. Return a determini
 
 No files under user-owned `docs/designs/` were edited. The production smoke was repeated through `src/pdf-extract.js` with controlled fixtures. Sources checked for parser compatibility: [PDF.js v4.10.38 package metadata](https://github.com/mozilla/pdf.js/blob/v4.10.38/package.json), [PDF.js Node API](https://github.com/mozilla/pdf.js/blob/v4.10.38/src/display/api.js), [PDF.js Node utilities](https://github.com/mozilla/pdf.js/blob/v4.10.38/src/display/node_utils.js).
 
+## Amendment: image OCR (2026-12-02)
+
+The user asked to start image OCR before items 10 to 13 closed. The design is in `docs/designs/image-ocr-brief.md` (approved 2026-12-02). This amendment supersedes three statements above for PNG and JPEG files only:
+
+- "Do not add image OCR/vision": local OCR of PNG and JPEG text is added, off by default. Vision models, scanned PDFs, other formats and audio or video stay out of scope.
+- Image hits return `{file, excerpt, source_truncated, ocr: true}`, with no `line` or `page`. This amends "exactly one of line or page" for image results only. PDF and Markdown hits are unchanged.
+- Image records are File nodes with `language` `image`, `document_only` true, and `image_extraction_version` (separate from `document_extraction_version`, so Markdown and PDF are not re-extracted). Recognition runs only on an explicit `index_repository`.
+
 ## Implementation verification (updated 2026-12-01 after review fixes)
 
 - `npm.cmd test`: 461 passed, 0 failed, 2 skipped across 463 tests (26.6 s).

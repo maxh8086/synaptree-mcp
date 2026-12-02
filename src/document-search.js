@@ -45,7 +45,7 @@ export function formatDocumentHit(row, wanted) {
   if (!match) return null;
   const result = { file: row.file_path };
   if (row.document_format === 'pdf') result.page = Number(row.page?.toNumber?.() ?? row.page);
-  else {
+  else if (row.document_format !== 'image') {
     let line = Number(row.start_line?.toNumber?.() ?? row.start_line ?? 1);
     const prefix = [...String(row.document_content)].slice(0, match.offset);
     for (const point of prefix) if (point === '\n') line++;
@@ -53,6 +53,8 @@ export function formatDocumentHit(row, wanted) {
   }
   result.excerpt = match.excerpt;
   result.source_truncated = !!row.document_truncated;
+  // OCR text has no line or page; the marker tells a reader the text was recognised, not copied from the file.
+  if (row.document_format === 'image') result.ocr = true;
   return result;
 }
 

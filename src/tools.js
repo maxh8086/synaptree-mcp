@@ -3,7 +3,8 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { z } from 'zod';
 import { ROOT_LABEL, NODE_LABELS, EDGE_TYPES, PRODUCED_EDGE_TYPES, DEFAULT_IGNORE_DIRS, assertEdge } from './constants.js';
-import { sha256, walk, readPdfFile } from './indexer.js';
+import { sha256, walk, readPdfFile, readImageFile } from './indexer.js';
+import { isImageFile } from './image-ocr.js';
 import { HttpError, headSha, meta, pkey, refreshIndex, setMeta } from './refresh.js';
 import { langForFile } from './langs.js';
 import * as C from './compact.js';
@@ -391,7 +392,7 @@ export function buildTools() {
     { project, root_path: z.string().optional(), force: z.boolean().optional() },
     async (ctx, a) => {
       const root = a.root_path ? path.resolve(a.root_path) : rootOf(ctx, a.project);
-      const stats = await refreshIndex(ctx, a.project, { root, force: a.force });
+      const stats = await refreshIndex(ctx, a.project, { root, force: a.force, explicit: true });
       if (summarizeEnabled(ctx.cfg)) {
         stats.summaries = await summarizeMissing(ctx, a.project, { limit: ctx.cfg.summarizeOnIndex.limit }).catch((e) => ({ error: e.message }));
       }
@@ -706,31 +707,37 @@ export function buildTools() {
   const documentQuerySchema = z.string().superRefine((value, issue) => {
     if (!validateDocumentQuery(value)) issue.addIssue({ code: 'custom', message: 'query must have 1–200 code points and 1–10 Unicode letter/number tokens' });
   });
-  add('search_documents', 'Search indexed Markdown sections and PDF text pages using exact Unicode tokens.',
+  add('search_documents', 'Search indexed Markdown sections, PDF text pages and, only when the server runs with SYNAPTREE_IMAGE_OCR=1, OCR text from PNG and JPEG images, using exact Unicode tokens. Image results have no line or page and carry ocr:true.',
     { project, query: documentQuerySchema, limit: z.number().int().min(1).max(50).optional() },
     async (ctx, a) => {
       const parsed = validateDocumentQuery(a.query);
       if (!parsed) throw new HttpError(400, 'invalid document query');
       const limit = a.limit ?? 25;
       const t = tenant(ctx, a.project);
+      // Image text is filtered out at query time when the switch is off, so stale text from an earlier run stays hidden.
+      const ocr = !!ctx.cfg?.imageOcr;
+      const formats = ocr ? ['markdown', 'pdf', 'image'] : ['markdown', 'pdf'];
+      const truncatable = ocr ? ['markdown', 'image'] : ['markdown'];
+      const list = (values) => `[${values.map((value) => `'${value}'`).join(',')}]`;
       try {
         if (ctx.db.documentIndexReady && !(await ctx.db.documentIndexReady())) throw new HttpError(503, 'document index is unavailable', { code: 'index_unavailable' });
         return await readyGraphRead(ctx, a.project, async () => {
           const scope = documentScope(t.user_id, a.project);
           const q = [scope, ...documentTokenDigests(parsed.query)].join(' AND ');
-          const params = { u: t.user_id, r: a.project, scope, q, fetch: limit + 1 };
+          const params = { u: t.user_id, r: a.project, scope, q, fetch: limit + 1, ocr };
           const [rows, coverage, skips] = await Promise.all([
             ctx.db.run(`CALL db.index.fulltext.queryNodes('document_fulltext_idx', $q) YIELD node AS n, score
               WHERE n.user_id=$u AND n.repo_name=$r AND n:Resource AND n.document_scope=$scope
-                AND n.document_format IN ['markdown','pdf']
+                AND n.document_format IN ${list(formats)}
               RETURN n.qualified_name AS qualified_name, n.file_path AS file_path, n.document_format AS document_format,
                 n.page AS page, n.start_line AS start_line, n.document_content AS document_content,
                 n.document_truncated AS document_truncated, score
               ORDER BY score DESC, file_path ASC, coalesce(page,start_line) ASC, qualified_name ASC
               LIMIT toInteger($fetch)`, params),
             ctx.db.run(`MATCH (n:${ROOT_LABEL} {user_id:$u, repo_name:$r}) WHERE n:Resource AND n.document_scope=$scope
-              AND n.document_format='markdown' AND n.document_truncated=true RETURN count(n) AS count`, params),
-            ctx.db.run(`MATCH (f:File {user_id:$u, repo_name:$r}) WHERE f.document_status='skipped' RETURN count(f) AS count`, params),
+              AND n.document_format IN ${list(truncatable)} AND n.document_truncated=true RETURN count(n) AS count`, params),
+            ctx.db.run(`MATCH (f:File {user_id:$u, repo_name:$r}) WHERE f.document_status='skipped' AND (coalesce(f.language,'') <> 'image' OR $ocr)
+              RETURN count(f) AS count`, params),
           ]);
           const count = (value) => Number(value?.toNumber?.() ?? value ?? 0);
           return documentSearchResponse({ rows: rows.map((row) => ({ hit: formatDocumentHit(row, parsed.tokens) })), limit,
@@ -761,7 +768,7 @@ export function buildTools() {
       return readyGraphRead(ctx, a.project, async () => {
         const n = await nodeByQn(ctx, a.project, a.qualified_name);
         if (!n) throw new HttpError(404, 'symbol not found');
-        if (n.document_only || String(n.file_path ?? '').toLowerCase().endsWith('.pdf')) throw new HttpError(400, 'This document content is searchable through search_documents');
+        if (n.document_only || String(n.file_path ?? '').toLowerCase().endsWith('.pdf') || isImageFile(String(n.file_path ?? ''))) throw new HttpError(400, 'This document content is searchable through search_documents');
         const root = meta(ctx, a.project).root;
         const disk = root && n.file_path ? await readLines(root, n.file_path, n.start_line ?? 1, n.end_line ?? (n.start_line ?? 1) + 60).catch(() => null) : null;
         const stored = n.source ?? '';
@@ -837,13 +844,19 @@ export function buildTools() {
       const known = await ctx.db.fileHashes(tenant(ctx, a.project));
       const seen = new Set();
       const added = [], modified = [];
-      for await (const full of walk(root, [...DEFAULT_IGNORE_DIRS, ...(ctx.cfg.ignore ?? [])], undefined, { includePdf: true })) {
+      const imageOn = !!ctx.cfg.imageOcr;
+      for await (const full of walk(root, [...DEFAULT_IGNORE_DIRS, ...(ctx.cfg.ignore ?? [])], undefined, { includePdf: true, includeImages: true })) {
         const rel = path.relative(root, full).split(path.sep).join('/');
         seen.add(rel);
         const h = known.get(rel);
         const pdf = path.extname(rel).toLowerCase() === '.pdf';
-        if (h === undefined) { if (langForFile(rel) || pdf) added.push(rel); }
-        else if (pdf ? (await readPdfFile(full)).hash !== h : sha256(await fs.readFile(full, 'utf8')) !== h) modified.push(rel);
+        const image = isImageFile(rel);
+        // Unknown images are not reported while the switch is off: they would never be indexed.
+        if (image && h === undefined && !imageOn) continue;
+        if (h === undefined) { if (langForFile(rel) || pdf || image) added.push(rel); }
+        else if (pdf ? (await readPdfFile(full)).hash !== h
+          : image ? (await readImageFile(full)).hash !== h
+            : sha256(await fs.readFile(full, 'utf8')) !== h) modified.push(rel);
       }
       const removed = [...known.keys()].filter((k) => !seen.has(k));
       // Git-aware: working-tree changes per git (null when git or a repo is unavailable), plus index staleness by commit.
@@ -1001,7 +1014,7 @@ export function buildTools() {
       return {
         format: 'synaptree-export/1', project: a.project,
         nodes: nodes.map((x) => { const { user_id, repo_name, embedding, source, refs, document_content, document_terms, document_scope,
-          document_truncated, document_format, document_status, document_skip_reason, document_extraction_version, document_only, page, ...rest } = x.p;
+          document_truncated, document_format, document_status, document_skip_reason, document_extraction_version, image_extraction_version, document_only, page, ...rest } = x.p;
           return { ...rest, label: x.l.find((l) => NODE_LABELS.includes(l)) ?? 'Function' }; }),
         edges: edges.map((e) => ({ ...e, lines: e.lines?.map(Number) ?? null })), annotations: ctx.store.get('annotations', {})[pkey(ctx, a.project)] ?? {},
       };
@@ -1035,7 +1048,7 @@ export function buildTools() {
       }
       const documentOnlyNames = new Set(a.data.nodes.filter((n) => n.document_only).map((n) => n.qualified_name));
       const documentFields = new Set(['document_content', 'document_terms', 'document_scope', 'document_truncated',
-        'document_format', 'document_status', 'document_skip_reason', 'document_extraction_version', 'document_only', 'page']);
+        'document_format', 'document_status', 'document_skip_reason', 'document_extraction_version', 'image_extraction_version', 'document_only', 'page']);
       const nodes = a.data.nodes.filter((n) => !n.document_only).map((n) => Object.fromEntries(Object.entries(n).filter(([key]) => !documentFields.has(key))));
       const edges = a.data.edges.filter((e) => !documentOnlyNames.has(e.from) && !documentOnlyNames.has(e.to));
       await ctx.db.importGraph(tenant(ctx, a.project), nodes, edges);
