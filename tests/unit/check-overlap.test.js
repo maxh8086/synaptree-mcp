@@ -15,7 +15,7 @@ import { createMcpServer, CORE_TOOLS, TOOLS } from '../../src/mcp.js';
 
 const exec = promisify(execFile);
 const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
-const SCOPE = 'textual + file evidence only; not semantic, build or test';
+const SCOPE = 'textual, file and symbol evidence; not semantic, build or test';
 
 async function git(root, args) {
   const { stdout } = await exec('git', ['-C', root, '-c', 'commit.gpgsign=false', ...args]);
@@ -50,7 +50,7 @@ async function fixture(t) {
   await git(root, ['config', 'core.autocrlf', 'false']);
   await write(root, {
     'src/lib.js': 'export const a = 1;\n',
-    'src/other.js': lines(10, 'other'),
+    'src/other.js': lines(10, '// other'),
     'docs.txt': lines(10, 'doc'),
     'package-lock.json': lines(10, 'lock'),
   });
@@ -64,12 +64,12 @@ async function fixture(t) {
     await git(root, ['commit', '-qm', message]);
   };
   const docs = lines(10, 'doc');
-  const other = lines(10, 'other');
+  const other = lines(10, '// other');
   const lock = lines(10, 'lock');
   await branch('same-line-a', 'main', { 'docs.txt': withLine(docs, 3, 'doc 3 from A') });
   await branch('same-line-b', 'main', { 'docs.txt': withLine(docs, 3, 'doc 3 from B') });
-  await branch('other-a', 'main', { 'src/other.js': withLine(other, 1, 'other 1 A') });
-  await branch('other-b', 'main', { 'src/other.js': withLine(other, 10, 'other 10 B') });
+  await branch('other-a', 'main', { 'src/other.js': withLine(other, 1, '// other 1 A') });
+  await branch('other-b', 'main', { 'src/other.js': withLine(other, 10, '// other 10 B') });
   await branch('stack-child', 'same-line-a', { 'stacked.txt': 'child\n' });
   await branch('add-new', 'main', { 'src/new.js': 'export const n = 1;\n' });
   await branch('lock-a', 'main', { 'package-lock.json': withLine(lock, 1, 'lock 1 A') });

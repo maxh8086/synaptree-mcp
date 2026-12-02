@@ -210,6 +210,10 @@ export function renderOverlapCheck(o) {
   for (const p of o.pairs) {
     const mb = p.merge_base ? p.merge_base.slice(0, 7) : 'none';
     lines.push(`PAIR ${p.a} ${p.b} risk ${p.risk} level ${p.level}${p.stacked ? ' stacked' : ''} merge-base ${mb} (${p.risk_reason})`);
+    for (const s of p.shared_symbols ?? []) lines.push(`symbols both changed: ${s.file} ${s.symbol} (${s.a}/${s.b})`);
+    if (p.shared_symbols_truncated) lines.push('symbols both changed: more not listed (cap 100 per pair)');
+    for (const e of p.symbols_not_compared ?? []) lines.push(`symbols not compared: ${e.file} (${e.reason})`);
+    if (p.order_hint) lines.push(`order: ${p.order_hint.first} before ${p.order_hint.then} (${p.order_hint.reason})`);
   }
   lines.push(...(o.notes ?? []));
   for (const i of o.items) lines.push([i.severity, i.rule, i.where, i.message].filter(Boolean).join(' '));

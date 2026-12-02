@@ -1,20 +1,25 @@
-// check_overlap: textual and file-level overlap between 2 to 4 local refs of one checkout. Read-only.
+// check_overlap: textual, file and symbol overlap between 2 to 4 local refs of one checkout. Read-only.
 // Writes nothing: merge-tree writes to a temp object directory (removed in finally), and every other call is a read.
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { HttpError, meta } from './refresh.js';
 import { gitRaw } from './git.js';
+import { diffSymbols, symbolLanguage, symbolsOf } from './symbol-diff.js';
 
-export const OVERLAP_SCOPE = 'textual + file evidence only; not semantic, build or test';
+export const OVERLAP_SCOPE = 'textual, file and symbol evidence; not semantic, build or test';
 const DEFAULT_MAX_FILES = 200;
 const DEFAULT_DEADLINE_MS = 60_000;
 const GIT_TIMEOUT_MS = 30_000;
 const RENAME_NOTE_CAP = 5;
+const SYMBOL_CAP = 100;
+const MAX_BLOB_BYTES = 1_000_000;
 const SEVERITY_RANK = { ERROR: 0, WARNING: 1, INFO: 2 };
 // Worst first. unknown outranks medium and low, but not high.
 const RISK_RANK = { high: 0, unknown: 1, medium: 2, low: 3 };
-const LEVELS = ['textual_conflict', 'stacked', 'shared_file', 'none'];
+const LEVELS = ['textual_conflict', 'stacked', 'symbol_both_changed', 'shared_file', 'none'];
+// Symbol reasons that mean an allowlisted file was not compared, so the pair is unknown.
+const UNCOMPARED_UNKNOWN = new Set(['read_failed', 'parse_failed', 'too_large', 'deadline']);
 const SENSITIVE = [
   /(^|\/)(package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lockb?|Cargo\.lock|poetry\.lock|Pipfile\.lock|Gemfile\.lock|composer\.lock|go\.sum)$/,
   /(^|\/)(package\.json|Cargo\.toml|go\.mod|pyproject\.toml|Gemfile|pom\.xml|build\.gradle(\.kts)?|settings\.gradle(\.kts)?|requirements[^/]*\.txt)$/,
@@ -173,7 +178,8 @@ function renameNotes(renames) {
   return notes;
 }
 
-// One pair, in input order. Returns the pair record, its items and the per-side file lists it used.
+// Stage 1 for one pair, in input order. Returns the finished pair for stacked and unknown pairs, or a work item
+// whose risk, level and items are finished after the symbol pass (finishPair).
 async function comparePair(run, root, st, ref, i, j) {
   const a = ref[i].ref; const b = ref[j].ref;
   const label = `${a} ~ ${b}`;
@@ -183,16 +189,21 @@ async function comparePair(run, root, st, ref, i, j) {
   });
 
   const mb = await run(root, ['merge-base', ref[i].sha, ref[j].sha]);
-  if (mb.code !== 0 && mb.code !== 1) return { pair: unknownPair(`merge_base_failed:${mb.code}`, null), items: [] };
+  if (mb.code !== 0 && mb.code !== 1) return { pair: unknownPair(`merge_base_failed:${mb.code}`, null), items: [], work: null };
   const mergeBase = mb.code === 0 ? mb.stdout.trim() : null;
-  if (!mergeBase) return { pair: unknownPair('no_merge_base', null), items: [] };
+  if (!mergeBase) return { pair: unknownPair('no_merge_base', null), items: [], work: null };
 
   if (mergeBase === ref[i].sha || mergeBase === ref[j].sha) {
     const items = [{ severity: 'INFO', rule: 'stacked', where: label, message: `${mergeBase === ref[i].sha ? a : b} is contained in ${mergeBase === ref[i].sha ? b : a}`, refs: [a, b] }];
-    return { pair: { merge_base: mergeBase, level: 'stacked', risk: 'low', risk_reason: 'stacked', stacked: true, textual_conflicts: [], shared_files: [] }, items };
+    const first = mergeBase === ref[i].sha ? a : b;
+    const then = first === a ? b : a;
+    return {
+      pair: { merge_base: mergeBase, level: 'stacked', risk: 'low', risk_reason: 'stacked', stacked: true, textual_conflicts: [], shared_files: [] },
+      items, work: null, order: { first, then },
+    };
   }
 
-  if (Date.now() >= st.deadline) return { pair: unknownPair('deadline', mergeBase), items: [] };
+  if (Date.now() >= st.deadline) return { pair: unknownPair('deadline', mergeBase), items: [], work: null };
   const timeout = Math.min(GIT_TIMEOUT_MS, Math.max(1000, st.deadline - Date.now()));
   let sideA; let sideB;
   try {
@@ -200,7 +211,7 @@ async function comparePair(run, root, st, ref, i, j) {
     sideB = await changedSince(run, root, mergeBase, ref[j].sha, st.maxFiles, timeout);
   } catch (error) {
     st.notes.push(clip(`# ${label}: could not list changed files: ${error.message}`, 300));
-    return { pair: unknownPair('diff_failed', mergeBase), items: [] };
+    return { pair: unknownPair('diff_failed', mergeBase), items: [], work: null };
   }
   for (const [side, index] of [[sideA, i], [sideB, j]]) {
     for (const file of side.skipped) st.skipped[index].set(file, 'over_cap');
@@ -223,7 +234,67 @@ async function comparePair(run, root, st, ref, i, j) {
     }
   }
 
-  const conflicts = merged.ran ? merged.conflicts : null;
+  return {
+    pair: null, items: [], order: null,
+    work: {
+      a, b, sha: [ref[i].sha, ref[j].sha], mergeBase, shared, skipped, merged,
+      conflicts: merged.ran ? merged.conflicts : null,
+      statusA: new Map(sideA.kept), statusB: new Map(sideB.kept),
+    },
+  };
+}
+
+// Symbol pass for one work item. Runs after every stage 1 comparison. Each read and parse checks the deadline.
+async function loadSymbols(run, root, st, rev, file, absent) {
+  if (absent) return { status: 'ok', symbols: [] };
+  const key = `${rev}\0${file}`;
+  if (st.symbolCache.has(key)) return st.symbolCache.get(key);
+  if (Date.now() >= st.deadline) return { status: 'deadline', symbols: [] };
+  const out = await readBlobSymbols(run, root, st, rev, file);
+  if (out.status !== 'deadline') st.symbolCache.set(key, out);
+  return out;
+}
+
+async function readBlobSymbols(run, root, st, rev, file) {
+  const fail = (status) => ({ status, symbols: [] });
+  const deadlinePassed = () => Date.now() >= st.deadline;
+  const timeout = Math.min(GIT_TIMEOUT_MS, Math.max(1000, st.deadline - Date.now()));
+  const tree = await run(root, ['ls-tree', '-z', rev, '--', file], { timeout });
+  if (tree.code !== 0) return fail('read_failed');
+  const mode = /^(\d{6}) /.exec(tree.stdout)?.[1];
+  if (!mode) return fail('read_failed');
+  if (mode === '120000' || mode === '160000') return fail('not_regular');
+  if (deadlinePassed()) return fail('deadline');
+  const size = await run(root, ['cat-file', '-s', `${rev}:${file}`], { timeout });
+  if (size.code !== 0) return fail('read_failed');
+  if (Number(size.stdout.trim()) > MAX_BLOB_BYTES) return fail('too_large');
+  if (deadlinePassed()) return fail('deadline');
+  const blob = await run(root, ['cat-file', 'blob', `${rev}:${file}`], { timeout });
+  if (blob.code !== 0) return fail('read_failed');
+  if (blob.stdout.includes('\0')) return fail('binary');
+  if (deadlinePassed()) return fail('deadline');
+  const parsed = await symbolsOf(file, blob.stdout);
+  if (parsed.status !== 'ok') return fail(parsed.status);
+  return { status: 'ok', symbols: parsed.symbols };
+}
+
+async function symbolPass(run, root, st, w) {
+  const findings = []; const notCompared = [];
+  for (const file of w.shared) {
+    if (!symbolLanguage(file)) { notCompared.push({ file, reason: 'unsupported_language' }); continue; }
+    const base = await loadSymbols(run, root, st, w.mergeBase, file, w.statusA.get(file) === 'A' || w.statusB.get(file) === 'A');
+    const a = await loadSymbols(run, root, st, w.sha[0], file, w.statusA.get(file) === 'D');
+    const b = await loadSymbols(run, root, st, w.sha[1], file, w.statusB.get(file) === 'D');
+    const bad = [base, a, b].find((r) => r.status !== 'ok');
+    if (bad) { notCompared.push({ file, reason: bad.status }); continue; }
+    for (const f of diffSymbols(base.symbols, a.symbols, b.symbols)) findings.push({ file, symbol: f.symbol, a: f.a, b: f.b });
+  }
+  return { findings, notCompared };
+}
+
+// Builds the pair record, its items, level and risk once the symbol pass has run for it.
+function finishPair(w, sym) {
+  const { a, b, mergeBase, shared, skipped, conflicts, merged } = w;
   const items = [];
   for (const file of conflicts ?? []) {
     const message = merged.legacy
@@ -235,9 +306,15 @@ async function comparePair(run, root, st, ref, i, j) {
     items.push({ severity: 'INFO', rule: 'shared_file', where: file, message: `both branches changed ${file} since their merge base`, refs: [a, b] });
     if (isSensitive(file)) items.push({ severity: 'INFO', rule: 'shared_sensitive_path', where: file, message: `${file} is a migration, lockfile, manifest or config`, refs: [a, b] });
   }
+  const sharedSymbols = sym.findings.slice(0, SYMBOL_CAP);
+  for (const f of sharedSymbols) {
+    items.push({ severity: 'WARNING', rule: 'symbol_both_changed', where: f.file, message: `both branches changed ${f.symbol} (${f.a} / ${f.b})`, refs: [a, b] });
+  }
+  const notCompared = sym.notCompared;
 
   let level = 'none';
   if (conflicts?.length) level = 'textual_conflict';
+  else if (sharedSymbols.length) level = 'symbol_both_changed';
   else if (shared.length) level = 'shared_file';
 
   let risk; let reason;
@@ -245,12 +322,17 @@ async function comparePair(run, root, st, ref, i, j) {
   else if (!merged.ran) { risk = 'unknown'; reason = merged.reason ?? 'merge_tree_not_run'; }
   else if (merged.legacy) { risk = 'unknown'; reason = 'legacy_unverified'; }
   else if (skipped) { risk = 'unknown'; reason = 'files_skipped'; }
+  else if (notCompared.some((e) => UNCOMPARED_UNKNOWN.has(e.reason))) { risk = 'unknown'; reason = 'symbols_not_compared'; }
+  else if (sharedSymbols.length) { risk = 'medium'; reason = 'symbol_both_changed'; }
   else if (shared.some(isSensitive)) { risk = 'medium'; reason = 'sensitive_path'; }
   else if (shared.length) { risk = 'low'; reason = 'shared_file'; }
   else { risk = 'low'; reason = 'no_shared_file'; }
 
   return {
-    pair: { merge_base: mergeBase, level, risk, risk_reason: reason, stacked: false, textual_conflicts: conflicts, shared_files: shared },
+    pair: {
+      merge_base: mergeBase, level, risk, risk_reason: reason, stacked: false, textual_conflicts: conflicts, shared_files: shared,
+      shared_symbols: sharedSymbols, shared_symbols_truncated: sym.findings.length > SYMBOL_CAP, symbols_not_compared: notCompared,
+    },
     items,
   };
 }
@@ -276,20 +358,37 @@ export async function checkOverlap(ctx, { project, refs, max_findings = 20 }, op
     maxFiles: opts.maxFiles ?? DEFAULT_MAX_FILES,
     files: resolved.map(() => new Set()),
     skipped: resolved.map(() => new Map()),
+    symbolCache: new Map(),
   };
 
-  const pairs = []; const items = [];
+  // Pass one: every stage 1 comparison, for all pairs.
+  const stage = [];
   for (let i = 0; i < resolved.length; i++) {
     for (let j = i + 1; j < resolved.length; j++) {
-      const { pair, items: found } = await comparePair(run, root, st, resolved, i, j);
-      pairs.push({
-        a: resolved[i].ref, b: resolved[j].ref, ...pair,
-        order_hint: null, order_hint_status: 'not_computed',
-      });
-      items.push(...found);
+      const r = await comparePair(run, root, st, resolved, i, j);
+      stage.push({ a: resolved[i].ref, b: resolved[j].ref, ...r });
     }
   }
+  // Pass two: symbol work for the pairs that were analysed, after all stage 1 comparisons.
+  for (const s of stage) {
+    if (s.work && s.work.shared.length > 0) s.sym = await symbolPass(run, root, st, s.work);
+    else if (s.work) s.sym = { findings: [], notCompared: [] };
+  }
+  if (stage.some((s) => s.work && s.work.shared.length > 0)) st.notes.push('# code outside symbols (imports, top-level statements, constants) is not compared');
+
+  const pairs = []; const items = [];
+  for (const s of stage) {
+    const done = s.work ? finishPair(s.work, s.sym) : { pair: { ...s.pair, shared_symbols: null, shared_symbols_truncated: false, symbols_not_compared: null }, items: s.items };
+    const pair = done.pair;
+    pairs.push({
+      a: s.a, b: s.b, ...pair,
+      order_hint: s.order ? { first: s.order.first, then: s.order.then, reason: 'stacked' } : null,
+      order_hint_status: s.order ? 'from_stacking' : (s.work ? 'no_evidence' : 'not_computed'),
+    });
+    items.push(...done.items);
+  }
   if (pairs.some((p) => p.risk_reason === 'deadline')) st.notes.push('# total deadline reached: pairs not compared are unknown');
+  if (pairs.some((p) => p.symbols_not_compared?.some((e) => e.reason === 'deadline'))) st.notes.push('# total deadline reached: symbols not compared are unknown');
   st.notes.push(...renameNotes(st.renames));
 
   items.sort((x, y) => (SEVERITY_RANK[x.severity] ?? 3) - (SEVERITY_RANK[y.severity] ?? 3)
