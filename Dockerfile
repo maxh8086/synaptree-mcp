@@ -27,7 +27,7 @@ RUN npm ci --omit=dev \
   && rm -rf node_modules/onnxruntime-node/bin/napi-v6/darwin node_modules/onnxruntime-node/bin/napi-v6/win32 \
   && npm cache clean --force
 # Optional image OCR (PNG/JPEG text for search_documents). Off by default: build with --build-arg WITH_OCR=1 and set
-# SYNAPTREE_IMAGE_OCR=1 at run time. Versions match the optional peerDependencies in package.json; scripts stay off.
+# SYNAPTREE_IMAGE_OCR=1 at run time. Versions match OCR_PACKAGES in src/image-ocr.js; scripts stay off.
 ARG WITH_OCR=0
 RUN if [ "$WITH_OCR" = "1" ]; then \
     npm install --no-save --omit=dev --ignore-scripts tesseract.js@7.0.0 tesseract.js-core@7.0.0 @tesseract.js-data/eng@1.0.0 \
