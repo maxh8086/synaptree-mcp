@@ -12,6 +12,7 @@ import { getState } from './guardrails.js';
 const CODE_EXT = /\.(?:js|jsx|mjs|cjs|ts|tsx|py)$/i;
 const INDEXED_EXT = /\.(?:js|mjs|cjs|ts|py|sh|ps1)$/i;
 const BATCH = 200;
+const comparisonObservations = new WeakMap();
 const SERVER_DIR = path.dirname(fileURLToPath(import.meta.url));
 const err = (code, detail = {}) => ({ code, ...detail });
 const rel = (p) => p.replace(/\\/g, '/');
@@ -40,6 +41,7 @@ async function scanSnapshot(root, base) {
   const untracked = await gitText(root, ['ls-files', '-z', '--others', '--exclude-standard']);
   for (const file of untracked.split('\0').filter(Boolean)) if (!statuses.has(rel(file))) statuses.set(rel(file), 'A');
   const files = [];
+  const snapshotFiles = new Map();
   for (const [file, status] of [...statuses].sort(([a], [b]) => a.localeCompare(b))) {
     if (status === 'D') continue;
     let digest;
@@ -47,7 +49,9 @@ async function scanSnapshot(root, base) {
       const target = path.join(root, ...file.split('/'));
       const st = await fs.stat(target);
       if (!st.isFile()) throw new Error('not a regular file');
-      digest = sha256(await fs.readFile(target));
+      const bytes = await fs.readFile(target);
+      digest = sha256(bytes);
+      snapshotFiles.set(file, Buffer.from(bytes));
     } catch (e) {
       if (CODE_EXT.test(file) && !/^tests\/fixtures\/semgrep\//i.test(file)) throw Object.assign(new Error(`cannot read ${file}`), { scanUnavailable:true });
       digest = sha256(Buffer.from('synaptree-unreadable-entry-v1'));
@@ -56,7 +60,28 @@ async function scanSnapshot(root, base) {
   }
   const rulesDir = path.resolve(SERVER_DIR, '..', 'rules');
   const rulesHash = await hashTree(rulesDir);
-  return { base: mergeBase, head, files, rules_sha: rulesHash };
+  const result = { base: mergeBase, head, files, rules_sha: rulesHash };
+  comparisonObservations.set(result, { trackedDiff: diff, snapshotFiles, files: new Map(), laterDiff: null, laterDiffFailed: false, laterDiffMatches: null });
+  return result;
+}
+
+// Comparison evidence stays out of the public snapshot and its serialized form.
+export function getComparisonObservation(snapshot) {
+  return snapshot && comparisonObservations.get(snapshot);
+}
+
+export function recordComparisonBytes(snapshot, file, bytes) {
+  const observation = getComparisonObservation(snapshot);
+  if (observation) observation.files.set(file, Buffer.from(bytes));
+}
+
+export function recordLaterTrackedDiff(snapshot, diff, failed = false) {
+  const observation = getComparisonObservation(snapshot);
+  if (observation) {
+    observation.laterDiff = diff;
+    observation.laterDiffFailed = failed;
+    observation.laterDiffMatches = !failed && diff === observation.trackedDiff;
+  }
 }
 
 async function hashTree(dir) {

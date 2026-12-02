@@ -11,16 +11,18 @@ import { authoredSymbolBacklinks } from './note-symbols.js';
 const testFile = /(^|.*\/)(tests?|__tests__|spec)\/.*|.*\.(test|spec)\.[a-z]+$/i;
 export const TEST_PATH = '(?i)' + testFile.source.replaceAll('\\/', '/');
 
-async function fileLines(root, rel) {
+async function fileLines(root, rel, onBytes) {
   const base = await fs.realpath(root);
   const file = await fs.realpath(path.resolve(base, rel));
   const relative = path.relative(base, file);
   if (relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)) throw new HttpError(400, 'path escapes project root');
-  return (await fs.readFile(file, 'utf8')).split(/\r?\n/);
+  const bytes = await fs.readFile(file);
+  onBytes?.(bytes);
+  return bytes.toString('utf8').split(/\r?\n/);
 }
 
-export async function readLines(root, rel, from, to) {
-  return (await fileLines(root, rel)).slice(Math.max(0, from - 1), to).join('\n');
+export async function readLines(root, rel, from, to, onBytes) {
+  return (await fileLines(root, rel, onBytes)).slice(Math.max(0, from - 1), to).join('\n');
 }
 
 // Patterns whose JS RegExp meaning differs from POSIX ERE stay on the JS path.

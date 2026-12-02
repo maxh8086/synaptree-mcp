@@ -12,6 +12,7 @@ import { REFS_VERSION } from '../../src/constants.js';
 import { extractSource } from '../../src/indexer.js';
 import { buildFile } from '../../src/linker.js';
 import { langForFile } from '../../src/langs.js';
+import { getComparisonObservation } from '../../src/scan-gate.js';
 
 const exec = promisify(execFile);
 const short = (sha) => sha.slice(0, 7);
@@ -156,6 +157,106 @@ test('CRLF on disk does not make unchanged symbols look changed', async (t) => {
   const rows = { callers: [{ file_path: 'src/use.js', start_line: 1, line: 2, lines: null }] };
   const text = renderChangeCheck(await checkChanges(ctxFor(root, { baseline: base, rows }), { project: 'p' }, refreshOk));
   assert.equal(text, `base ${short(base)}, 1 files changed, 0 blocking\n${ev(base, 'A0 M1 D0 | changed 1 removed 0 callers 1 (trusted 0)')}\n${DIRTY}\nINFO caller src/use.js:2 uses g (changed in src/crlf.js) [untrusted]`);
+});
+
+test('comparison observation retains the raw CRLF bytes read for symbols', async (t) => {
+  const source = 'export function f() {\r\n  return 1;\r\n}\r\n';
+  const { root, base } = await repo(t, { 'src/raw.js': 'export function f() {\n  return 0;\n}\n' });
+  await write(root, { 'src/raw.js': source });
+  let captured;
+  const gate = {
+    ...stubScan,
+    snapshot: async (...args) => {
+      const state = await (await import('../../src/scan-gate.js')).snapshot(...args);
+      captured ??= state;
+      return state;
+    },
+  };
+  await checkChanges(ctxFor(root, { baseline: base, gate }), { project: 'p' }, refreshOk);
+  const evidence = getComparisonObservation(captured);
+  assert.deepEqual(captured.files.map((f) => f.path), ['src/raw.js']);
+  assert.equal(evidence.snapshotFiles.get('src/raw.js').toString('utf8'), source);
+  assert.equal(evidence.files.get('src/raw.js').toString('utf8'), source);
+  assert.equal(typeof evidence.trackedDiff, 'string');
+});
+
+test('a scan failure retains the gate snapshot and its comparison observation', async (t) => {
+  const { root, base } = await repo(t, { 'src/a.js': 'export const a = 1;\n' });
+  await write(root, { 'src/a.js': 'export const a = 2;\n' });
+  let captured;
+  const gate = {
+    snapshot: async (...args) => {
+      const state = await (await import('../../src/scan-gate.js')).snapshot(...args);
+      captured ??= state;
+      return state;
+    },
+    scan: async () => { throw new Error('scanner unavailable'); },
+  };
+  await checkChanges(ctxFor(root, { baseline: base, gate }), { project: 'p' }, refreshOk);
+  assert.ok(captured);
+  assert.ok(getComparisonObservation(captured).trackedDiff.includes('src/a.js'));
+});
+
+test('the later tracked diff and bytes describe observations after the gate snapshot', async (t) => {
+  const { root, base } = await repo(t, { 'src/a.js': 'export const a = 1;\n' });
+  await write(root, { 'src/a.js': 'export const a = 2;\n' });
+  let captured;
+  const realGit = (await import('../../src/git.js')).git;
+  const gate = {
+    snapshot: async (...args) => {
+      const state = await (await import('../../src/scan-gate.js')).snapshot(...args);
+      captured ??= state;
+      return state;
+    },
+    scan: stubScan.scan,
+    git: async (...args) => {
+      await fs.writeFile(path.join(root, 'src/a.js'), 'export const a = 3;\n');
+      return realGit(...args);
+    },
+  };
+  await checkChanges(ctxFor(root, { baseline: base, gate }), { project: 'p' }, refreshOk);
+  const evidence = getComparisonObservation(captured);
+  assert.equal(evidence.laterDiff, evidence.trackedDiff);
+  assert.equal(evidence.laterDiffMatches, true);
+  assert.notEqual(evidence.snapshotFiles.get('src/a.js').toString('utf8'), evidence.files.get('src/a.js').toString('utf8'));
+  assert.equal(evidence.files.get('src/a.js').toString('utf8'), 'export const a = 3;\n');
+});
+
+test('a failed later Git diff is retained as unavailable evidence without changing the reply', async (t) => {
+  const { root, base } = await repo(t, { 'src/a.js': 'export const a = 1;\n' });
+  await write(root, { 'src/a.js': 'export const a = 2;\n' });
+  const expected = await checkChanges(ctxFor(root, { baseline: base }), { project: 'p' }, refreshOk);
+  let captured;
+  const gate = {
+    snapshot: async (...args) => {
+      const state = await (await import('../../src/scan-gate.js')).snapshot(...args);
+      captured ??= state;
+      return state;
+    },
+    scan: stubScan.scan,
+    git: async () => null,
+  };
+  const result = await checkChanges(ctxFor(root, { baseline: base, gate }), { project: 'p' }, refreshOk);
+  assert.deepEqual(result, expected);
+  assert.equal(getComparisonObservation(captured).laterDiffFailed, true);
+  assert.equal(getComparisonObservation(captured).laterDiffMatches, false);
+});
+
+test('a timed out later Git diff is retained as unavailable evidence', async (t) => {
+  const { root, base } = await repo(t, { 'src/a.js': 'export const a = 1;\n' });
+  await write(root, { 'src/a.js': 'export const a = 2;\n' });
+  let captured;
+  const gate = {
+    snapshot: async (...args) => {
+      const state = await (await import('../../src/scan-gate.js')).snapshot(...args);
+      captured ??= state;
+      return state;
+    },
+    scan: stubScan.scan,
+    git: async () => { throw Object.assign(new Error('git timed out'), { timedOut: true }); },
+  };
+  await checkChanges(ctxFor(root, { baseline: base, gate }), { project: 'p' }, refreshOk);
+  assert.equal(getComparisonObservation(captured).laterDiffFailed, true);
 });
 
 test('an edit past 8192 characters of a symbol is still compared', async (t) => {

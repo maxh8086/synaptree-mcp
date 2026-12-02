@@ -7,7 +7,7 @@ import { langForFile } from './langs.js';
 import { extractSource } from './indexer.js';
 import { buildFile } from './linker.js';
 import { getState } from './guardrails.js';
-import { runCompletionGate, utilDirExists } from './scan-gate.js';
+import { runCompletionGate, utilDirExists, recordComparisonBytes, recordLaterTrackedDiff } from './scan-gate.js';
 import { callTrustOf, provenanceOf } from './edge-evidence.js';
 
 const scope = 'user_id:$u, repo_name:$r';
@@ -63,7 +63,11 @@ export async function checkChanges(ctx, { project, base, head, max_findings = 20
   // Changed files: the snapshot (no deletions) plus deleted files from the diff against the merge base.
   const changed = new Map((gate.snapshot?.files ?? []).map((f) => [f.path, f.status]));
   if (mergeBase) {
-    const parts = (await git(root, ['diff', '--name-status', '-z', '--no-renames', '--relative', mergeBase]) ?? '').split('\0');
+    const args = ['diff', '--name-status', '-z', '--no-renames', '--relative', mergeBase];
+    let trackedDiff = null;
+    try { trackedDiff = await (ctx.gate?.git ?? git)(root, args); } catch {}
+    recordLaterTrackedDiff(gate.snapshot, trackedDiff, trackedDiff === null);
+    const parts = (trackedDiff ?? '').split('\0');
     for (let i = 0; i + 1 < parts.length;) {
       const status = parts[i++]; const file = parts[i++];
       if (file && status[0] === 'D') changed.set(rel(file), 'D');
@@ -87,7 +91,7 @@ export async function checkChanges(ctx, { project, base, head, max_findings = 20
     for (const [file, status] of [...changed].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
       if (!langForFile(file)) continue;
       const baseRaw = status === 'A' ? '' : await git(root, ['show', `${mergeBase}:./${file}`], 20_000);
-      const curRaw = status === 'D' ? '' : await readLines(root, file, 1, Infinity).catch(() => null);
+      const curRaw = status === 'D' ? '' : await readLines(root, file, 1, Infinity, (bytes) => recordComparisonBytes(gate.snapshot, file, bytes)).catch(() => null);
       const baseText = baseRaw === null ? null : eol(baseRaw);
       const curText = curRaw === null ? null : eol(curRaw);
       const before = baseText === null ? null : baseText ? await symbolsOf(ctx, project, file, baseText) : new Map();
