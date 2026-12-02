@@ -216,11 +216,13 @@ export const LANGS = {
     exts: ['.dart'], wasm: 'dart',
     defs: {
       class_definition: 'Class', enum_declaration: 'Enum', mixin_declaration: 'Class',
-      function_signature: 'Function',
+      // The body is a sibling of the signature, so the definition node must own both for calls to attach.
+      method_declaration: { kind: 'Function', nameFrom: ['signature', { type: 'function_signature' }] },
+      function_declaration: { kind: 'Function', nameFrom: ['signature'] },
     },
-    importTypes: ['import_or_export', 'library_import'],
+    calls: { method_invocation: { callee: 'function' } },
+    importTypes: ['import_or_export'],
     commentTypes: ['comment', 'documentation_comment'],
-    extendToSibling: 'function_body',
   },
   zig: {
     exts: ['.zig'], wasm: 'zig',

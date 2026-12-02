@@ -25,6 +25,17 @@ function nameOf(node) {
   return c ? c.text : null;
 }
 
+// nameFrom walks child fields (strings) or first named children of a type ({type}) to the node that carries the name.
+function defName(node, spec) {
+  if (!spec?.nameFrom) return nameOf(node);
+  let n = node;
+  for (const step of spec.nameFrom) {
+    n = typeof step === 'string' ? n.childForFieldName(step) : n.namedChildren.find((c) => c.type === step.type);
+    if (!n) return null;
+  }
+  return nameOf(n);
+}
+
 function resolveKind(spec, node) {
   if (typeof spec === 'string') return spec;
   let kind = spec.kind;
@@ -142,7 +153,7 @@ export function extractTree(tree, source, cfg) {
 
     const defSpec = cfg.defs?.[t];
     if (defSpec) {
-      const name = nameOf(node);
+      const name = defName(node, defSpec);
       const conditionalChild = typeof defSpec === 'object' && defSpec.ifChild;
       const matchesChild = !conditionalChild || node.namedChildren.some((child) => child.type === conditionalChild);
       if (name && matchesChild && !(cfg.requireBody?.includes(t) && !node.childForFieldName('body'))) {
