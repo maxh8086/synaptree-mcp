@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { execFile } from 'node:child_process';
-import { snapshot, scan, semgrepArgs } from '../../src/scan-gate.js';
+import { snapshot, scan, semgrepArgs, getComparisonObservation } from '../../src/scan-gate.js';
 
 const exec = promisify(execFile);
 async function repo(t) {
@@ -29,6 +29,17 @@ test('snapshot captures modified and untracked files and reset base is accepted'
   assert.deepEqual(result.files.map((f) => [f.path, f.status]), [['base.txt','M'],['new.js','A']]);
   assert.equal(result.base, base);
   assert.match(result.files[1].sha256, /^[a-f0-9]{64}$/);
+});
+
+test('snapshot keeps the raw tracked listing privately, without changing its serialized shape', async (t) => {
+  const { root, base } = await repo(t);
+  await fs.writeFile(path.join(root, 'base.txt'), 'changed\r\n');
+  const state = await snapshot(root, base);
+  const observation = getComparisonObservation(state);
+  assert.equal(typeof observation.trackedDiff, 'string');
+  assert.ok(observation.trackedDiff.includes('base.txt'));
+  assert.deepEqual(Object.keys(state), ['base', 'head', 'files', 'rules_sha']);
+  assert.equal(JSON.stringify(state).includes('trackedDiff'), false);
 });
 
 test('merge-base preserves the baseline across a rebase', async (t) => {

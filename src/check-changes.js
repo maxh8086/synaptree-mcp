@@ -4,15 +4,19 @@ import { HttpError, headSha, meta, refreshIndex } from './refresh.js';
 import { git } from './git.js';
 import { readLines } from './locate.js';
 import { langForFile } from './langs.js';
-import { extractSource } from './indexer.js';
+import { extractSource, sha256 } from './indexer.js';
 import { buildFile } from './linker.js';
 import { getState } from './guardrails.js';
-import { runCompletionGate, utilDirExists } from './scan-gate.js';
+import { runCompletionGate, utilDirExists, recordComparisonBytes, recordLaterTrackedDiff, getComparisonObservation } from './scan-gate.js';
 import { callTrustOf, provenanceOf } from './edge-evidence.js';
+import { scanLinkedAuthoredNotes } from './note-symbols.js';
+import fs from 'node:fs/promises';
+import path from 'node:path';
 
 const scope = 'user_id:$u, repo_name:$r';
 const symbols = 'NOT n:File AND NOT n:Folder AND NOT n:Project';
 const NOT_SYMBOL = new Set(['Project', 'Folder', 'File', 'Route']);
+const ELIGIBLE = new Set(['Function', 'Method', 'Class', 'Interface', 'Enum', 'Type', 'Resource']);
 const RANK = { ERROR: 0, WARNING: 1, INFO: 2 };
 const TRUST_RANK = { trusted: 1, untrusted: 0 };
 const FILE_KIND = { A: 'A', M: 'M', D: 'D', T: 'M' };
@@ -23,13 +27,45 @@ const rel = (p) => p.replace(/\\/g, '/');
 const eol = (text) => text.replace(/\r\n?/g, '\n');
 const REF_KINDS = new Set(['call', 'type', 'heritage']);
 
-// Same builder the indexer uses, so qualified names and stored source text compare directly.
+// Reasons that suppress every linked-note candidate and collision identity.
+const SUPPRESSING = new Set(['no_base', 'comparison_not_observed', 'comparison_stale', 'deletions_not_listed']);
+const EMPTY_SIDE = { legacy: new Map(), linked: [], collisions: [] };
+// A qualified name without the ~line suffixes buildFile adds to repeated names.
+const bareName = (qn) => qn.replace(/~\d+(?=\.|$)/g, '');
+// True when the bare name, or one of its dotted ancestors, is an excluded collision name.
+function underExcluded(bare, excluded) {
+  for (let i = bare.length; i > 0; i--) if ((i === bare.length || bare[i] === '.') && excluded.has(bare.slice(0, i))) return true;
+  return false;
+}
+
+// Same builder the indexer uses, so qualified names and stored source text compare directly. `legacy` keeps the
+// HEAD rules. `linked` is null unless the extraction is whole: nullish or thrown extraction, a recovered parse,
+// the Bash fallback and invalid JSON all leave it null. Collisions are counted over every node buildFile emits.
 async function symbolsOf(ctx, project, file, source) {
-  try {
-    const extraction = await extractSource(file, source, ctx.cfg?.grammarsDir);
-    const built = buildFile(project, file, extraction ?? {}, { lang: langForFile(file)?.id ?? '', source, maxSource: Infinity });
-    return new Map(built.nodes.filter((n) => !NOT_SYMBOL.has(n.label) && !n.document_only).map((n) => [n.qualified_name, n]));
-  } catch { return null; }
+  const observe = {};
+  let extraction;
+  try { extraction = await extractSource(file, source, ctx.cfg?.grammarsDir, observe); } catch { return null; }
+  let nodes;
+  try { nodes = buildFile(project, file, extraction ?? {}, { lang: langForFile(file)?.id ?? '', source, maxSource: Infinity }).nodes; } catch { return null; }
+  const whole = extraction != null && !observe.recovered && !observe.fallback && !observe.invalid;
+  const counts = new Map();
+  for (const n of nodes) { const bare = bareName(n.qualified_name); counts.set(bare, (counts.get(bare) ?? 0) + 1); }
+  return {
+    legacy: new Map(nodes.filter((n) => !NOT_SYMBOL.has(n.label) && !n.document_only).map((n) => [n.qualified_name, n])),
+    linked: whole ? nodes.filter((n) => !NOT_SYMBOL.has(n.label) && ELIGIBLE.has(n.label) && !n.document_only) : null,
+    collisions: whole ? [...counts].filter(([, count]) => count > 1).map(([bare]) => bare) : [],
+  };
+}
+
+async function sideSymbols(ctx, project, file, text) {
+  if (text === null) return null;
+  return text ? symbolsOf(ctx, project, file, text) : EMPTY_SIDE;
+}
+
+// A deleted path counts as absent only when lstat says so (a dangling symlink is present).
+async function absentOnDisk(root, file) {
+  try { await fs.lstat(path.join(root, file)); return false; }
+  catch (e) { return e?.code === 'ENOENT' || e?.code === 'ENOTDIR'; }
 }
 
 export async function checkChanges(ctx, { project, base, head, max_findings = 20 }, refresh = refreshIndex) {
@@ -63,7 +99,11 @@ export async function checkChanges(ctx, { project, base, head, max_findings = 20
   // Changed files: the snapshot (no deletions) plus deleted files from the diff against the merge base.
   const changed = new Map((gate.snapshot?.files ?? []).map((f) => [f.path, f.status]));
   if (mergeBase) {
-    const parts = (await git(root, ['diff', '--name-status', '-z', '--no-renames', '--relative', mergeBase]) ?? '').split('\0');
+    const args = ['diff', '--name-status', '-z', '--no-renames', '--relative', mergeBase];
+    let trackedDiff = null;
+    try { trackedDiff = await (ctx.gate?.git ?? git)(root, args); } catch {}
+    recordLaterTrackedDiff(gate.snapshot, trackedDiff, trackedDiff === null);
+    const parts = (trackedDiff ?? '').split('\0');
     for (let i = 0; i + 1 < parts.length;) {
       const status = parts[i++]; const file = parts[i++];
       if (file && status[0] === 'D') changed.set(rel(file), 'D');
@@ -83,18 +123,40 @@ export async function checkChanges(ctx, { project, base, head, max_findings = 20
 
   // Symbols: removed names (defined in the base, gone now) and changed symbols (same name, other text).
   const removed = []; const changedSymbols = []; const skipped = [];
+  // Linked-note candidates come from tuples both sides saw whole; a file that is not whole contributes none.
+  const linkedCandidates = []; const linkedCollisions = []; const linkedIncomplete = new Set();
   if (mergeBase) {
+    const evidence = getComparisonObservation(gate.snapshot);
+    const digests = new Map((gate.snapshot?.files ?? []).map((f) => [f.path, f.sha256]));
     for (const [file, status] of [...changed].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
       if (!langForFile(file)) continue;
       const baseRaw = status === 'A' ? '' : await git(root, ['show', `${mergeBase}:./${file}`], 20_000);
-      const curRaw = status === 'D' ? '' : await readLines(root, file, 1, Infinity).catch(() => null);
+      const curRaw = status === 'D' ? '' : await readLines(root, file, 1, Infinity, (bytes) => recordComparisonBytes(gate.snapshot, file, bytes)).catch(() => null);
       const baseText = baseRaw === null ? null : eol(baseRaw);
       const curText = curRaw === null ? null : eol(curRaw);
-      const before = baseText === null ? null : baseText ? await symbolsOf(ctx, project, file, baseText) : new Map();
-      const after = curText === null ? null : curText ? await symbolsOf(ctx, project, file, curText) : new Map();
+      const before = await sideSymbols(ctx, project, file, baseText);
+      const after = await sideSymbols(ctx, project, file, curText);
+      const bytes = evidence?.files.get(file);
+      const digestOk = !!bytes && !!digests.get(file) && sha256(bytes) === digests.get(file);
+      const whole = status !== 'T' && before?.linked != null && after?.linked != null
+        && (status === 'D' ? await absentOnDisk(root, file) : digestOk);
+      if (!whole) linkedIncomplete.add(file);
       if (!before || !after) { skipped.push(file); continue; }
-      for (const [qn, node] of before) {
-        if (after.has(qn)) { if (after.get(qn).source !== node.source) changedSymbols.push({ qn, name: node.name, file }); }
+      if (whole) {
+        const excluded = new Set([...before.collisions, ...after.collisions]);
+        for (const bare of excluded) linkedCollisions.push({ file_path: file, qualified_name: bare });
+        const keep = (nodes) => new Map(nodes.filter((n) => !underExcluded(bareName(n.qualified_name), excluded)).map((n) => [n.qualified_name, n]));
+        const beforeLinked = keep(before.linked);
+        const afterLinked = keep(after.linked);
+        for (const [qn, node] of beforeLinked) {
+          const now = afterLinked.get(qn);
+          if (!now) linkedCandidates.push({ file_path: file, qualified_name: qn, change: 'removed' });
+          else if (now.source !== node.source) linkedCandidates.push({ file_path: file, qualified_name: qn, change: 'changed' });
+        }
+      }
+      // Legacy comparison, unchanged from HEAD.
+      for (const [qn, node] of before.legacy) {
+        if (after.legacy.has(qn)) { if (after.legacy.get(qn).source !== node.source) changedSymbols.push({ qn, name: node.name, file }); }
         else removed.push({ name: node.name, file });
       }
     }
@@ -156,8 +218,22 @@ export async function checkChanges(ctx, { project, base, head, max_findings = 20
     callers: callers.length, callers_by_trust: { trusted, untrusted: callers.length - trusted }, callers_complete: readyIndex,
   };
   const clean = stored && refreshed && !!gate.snapshot && items.length === 0 && (gate.reasons ?? []).length === 0 && skipped.length === 0 && index_matches_head;
+  const observation = getComparisonObservation(gate.snapshot);
+  const linkedReasons = [];
+  if ((gate.reasons ?? []).some((r) => r.code === 'baseline_invalid')) linkedReasons.push('no_base');
+  else if (!gate.snapshot || !observation || observation.trackedDiff === null) linkedReasons.push('comparison_not_observed');
+  if (observation?.laterDiffFailed) linkedReasons.push('deletions_not_listed');
+  if ((observation?.laterDiffMatches === false && !observation.laterDiffFailed) || (gate.reasons ?? []).some((r) => r.code === 'scan_stale')) linkedReasons.push('comparison_stale');
+  if (linkedIncomplete.size) linkedReasons.push('files_not_compared');
+  // Suppressed candidates also drop collision identities, so no note query runs for them.
+  const suppressed = linkedReasons.some((r) => SUPPRESSING.has(r));
+  const linked_notes = await scanLinkedAuthoredNotes(ctx.db, { user_id: u, repo_name: project }, {
+    candidates: suppressed ? [] : linkedCandidates,
+    collisionIdentities: suppressed ? [] : linkedCollisions,
+    reasons: linkedReasons,
+  });
   return {
     base: mergeBase ? short(mergeBase) : null, base_sha: mergeBase, head_sha, index_sha, index_matches_head, working_tree_dirty,
-    files: gate.snapshot ? changed.size : null, blocking, clean, notes, items, max_findings, summary,
+    files: gate.snapshot ? changed.size : null, blocking, clean, notes, items, max_findings, summary, linked_notes,
   };
 }

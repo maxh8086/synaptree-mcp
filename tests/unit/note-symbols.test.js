@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { authoredSymbolBacklinks, enrichSymbolLinks, lookupNoteSymbols, normalizeSymbolPath } from '../../src/note-symbols.js';
+import { authoredSymbolBacklinks, enrichSymbolLinks, lookupNoteSymbols, normalizeSymbolPath, scanLinkedAuthoredNotes } from '../../src/note-symbols.js';
 import { renderLocate } from '../../src/compact.js';
 
 test('symbol lookup is exact, tenant scoped, excludes document-only rows and bounds resolved metadata', async () => {
@@ -74,4 +74,126 @@ test('compact locate escapes control characters in note IDs without changing JSO
     note_backlinks:{items:[{id}],has_more:false,partial:false}};
   assert.match(renderLocate(result),/note:line\\nbreak\\tend/);
   assert.equal(result.note_backlinks.items[0].id,id);
+});
+
+test('linked note scan skips querying without candidates or collision identities', async () => {
+  let calls=0;
+  const db={run:async()=>{calls++;return [];}};
+  assert.deepEqual(await scanLinkedAuthoredNotes(db,{user_id:'u',repo_name:'p'},{candidates:[],collisionIdentities:[]}),
+    {status:'complete',reasons:[],items:[],omitted:0});
+  assert.equal(calls,0);
+});
+
+test('linked note scan scopes one bounded metadata query and applies limits deterministically', async () => {
+  let calls=0, cypher='', args;
+  const candidate={file_path:'src/a.js',qualified_name:'p.a'};
+  const rows=Array.from({length:12},(_,i)=>({note_id:`n${String(i).padStart(2,'0')}`,title:i===0?'':'Title '+i,
+    links_json:JSON.stringify([{type:'symbol',file_path:'src/a.js',qualified_name:'p.a'}])}));
+  rows.reverse();
+  const result=await scanLinkedAuthoredNotes({run:async(q,p)=>{calls++;cypher=q;args=p;return rows;}},{user_id:'u',repo_name:'p'},
+    {candidates:[candidate],collisionIdentities:[]});
+  assert.equal(calls,1); assert.equal(args.u,'u'); assert.equal(args.p,'p');
+  assert.match(cypher,/AuthoredNote/); assert.match(cypher,/LIMIT toInteger\(\$scan\)/);
+  assert.match(cypher,/\$json_limit/); assert.match(cypher,/\$id_limit/); assert.match(cypher,/substring\(raw_title,0,200\)/);
+  assert.equal(args.json_limit,8192); assert.equal(args.id_limit,495);
+  assert.equal(result.items.length,10); assert.equal(result.items[0].id,'note:n00');
+  assert.equal(result.items[0].title,'Untitled'); assert.equal(result.items[0].more_matches,0); assert.equal(result.omitted,2);
+});
+
+test('linked note scan checks collision links before exact candidates and keeps valid siblings', async () => {
+  let calls=0;
+  const rows=[{note_id:'n',title:' x '.repeat(100),links_json:JSON.stringify([
+    {type:'symbol',file_path:'src/a.js',qualified_name:'p.same'},
+    {type:'symbol',file_path:'src/b.js',qualified_name:'p.other'}, null])}];
+  const result=await scanLinkedAuthoredNotes({run:async()=>{calls++;return rows;}},{user_id:'u',repo_name:'p'},
+    {candidates:[{file_path:'src/a.js',qualified_name:'p.same',change:'changed'}],
+      collisionIdentities:[{file_path:'src/a.js',qualified_name:'p.same',name_path:['p','same']}]});
+  assert.equal(calls,1); assert.equal(result.status,'incomplete');
+  assert.deepEqual(result.items,[]); assert.ok(result.reasons.includes('files_not_compared'));
+  assert.ok(result.reasons.includes('note_rows_skipped'));
+});
+
+test('collision identities alone trigger a scan but unrelated links leave coverage complete', async () => {
+  let calls=0;
+  const result=await scanLinkedAuthoredNotes({run:async()=>{calls++;return [{note_id:'x',title:'X',links_json:'[{"type":"symbol","file_path":"src/a.js","qualified_name":"p.other"}]'}];}},
+    {user_id:'u',repo_name:'p'},{candidates:[],collisionIdentities:[{file_path:'src/a.js',qualified_name:'p.dup',name_path:['p','dup']}]});
+  assert.equal(calls,1); assert.equal(result.status,'complete'); assert.deepEqual(result.reasons,[]);
+});
+
+test('linked note scan keeps rows returned with the cap flag and does not return a 501st note', async () => {
+  const link='[{"type":"symbol","file_path":"a.js","qualified_name":"p.a"}]';
+  const candidate={file_path:'a.js',qualified_name:'p.a'};
+  const rows=[{note_id:'a',title:'A',links_json:link,scan_more:true}];
+  const result=await scanLinkedAuthoredNotes({run:async()=>rows},{user_id:'u',repo_name:'p'},{candidates:[candidate],collisionIdentities:[]});
+  assert.deepEqual(result.items.map((x)=>x.id),['note:a']); assert.deepEqual(result.reasons,['note_scan_capped']);
+  assert.equal(result.status,'incomplete');
+});
+
+test('linked note scan query slices exactly the cap and flags lookahead via scan_more', async () => {
+  let cypher='', args;
+  await scanLinkedAuthoredNotes({run:async(q,p)=>{cypher=q;args=p;return [];}},{user_id:'u',repo_name:'p'},
+    {candidates:[{file_path:'a.js',qualified_name:'p.a'}],collisionIdentities:[]});
+  assert.match(cypher,/range\(0, \$cap-1\) WHERE x < size\(scanned\)/);
+  assert.match(cypher,/size\(scanned\)>\$cap AS scan_more/);
+  assert.equal(args.scan,501); assert.equal(args.cap,500);
+});
+
+test('linked note scan treats non-string titles as Untitled and keeps the row', async () => {
+  const link='[{"type":"symbol","file_path":"a.js","qualified_name":"p.a"}]';
+  const rows=[{note_id:'num',title:42,links_json:link},{note_id:'list',title:['x'],links_json:link},{note_id:'nul',title:null,links_json:link}];
+  const result=await scanLinkedAuthoredNotes({run:async()=>rows},{user_id:'u',repo_name:'p'},
+    {candidates:[{file_path:'a.js',qualified_name:'p.a'}],collisionIdentities:[]});
+  assert.deepEqual(result.items.map((x)=>[x.id,x.title]),[['note:list','Untitled'],['note:nul','Untitled'],['note:num','Untitled']]);
+  assert.deepEqual(result.reasons,[]); assert.equal(result.status,'complete');
+});
+
+test('linked note scan skips rows with non-string IDs or non-string link JSON and flags them', async () => {
+  const link='[{"type":"symbol","file_path":"a.js","qualified_name":"p.a"}]';
+  for (const bad of [{note_id:null,title:'t',links_json:link,bad_id:true},{note_id:7,title:'t',links_json:link,bad_id:true},
+    {note_id:'obj',title:'t',links_json:5,bad_links_type:true},{note_id:'arr',title:'t',links_json:['x'],bad_links_type:true}]) {
+    const result=await scanLinkedAuthoredNotes({run:async()=>[bad]},{user_id:'u',repo_name:'p'},
+      {candidates:[{file_path:'a.js',qualified_name:'p.a'}],collisionIdentities:[]});
+    assert.deepEqual(result.items,[]); assert.deepEqual(result.reasons,['note_rows_skipped']); assert.equal(result.status,'incomplete');
+  }
+});
+
+test('linked note scan treats missing or empty links_json as an empty list', async () => {
+  const rows=[{note_id:'m',title:'t',links_json:null},{note_id:'e',title:'t',links_json:''}];
+  const result=await scanLinkedAuthoredNotes({run:async()=>rows},{user_id:'u',repo_name:'p'},
+    {candidates:[{file_path:'a.js',qualified_name:'p.a'}],collisionIdentities:[]});
+  assert.deepEqual(result,{status:'complete',reasons:[],items:[],omitted:0});
+});
+
+test('linked note scan skips an over-limit note ID that the query returned as null', async () => {
+  const link='[{"type":"symbol","file_path":"a.js","qualified_name":"p.a"}]';
+  const rows=[{note_id:null,title:'t',links_json:link,bad_id:true,scan_more:false},{note_id:'ok',title:'t',links_json:link}];
+  const result=await scanLinkedAuthoredNotes({run:async()=>rows},{user_id:'u',repo_name:'p'},
+    {candidates:[{file_path:'a.js',qualified_name:'p.a'}],collisionIdentities:[]});
+  assert.deepEqual(result.items.map((x)=>x.id),['note:ok']); assert.deepEqual(result.reasons,['note_rows_skipped']);
+});
+
+test('linked note scan reports malformed rows, query failures and UTF-16 ID bounds', async () => {
+  const candidate={file_path:'a.js',qualified_name:'p.a'};
+  const link='[{"type":"symbol","file_path":"a.js","qualified_name":"p.a"}]';
+  const rows=[{note_id:'x'.repeat(496),title:'ok',links_json:link,scan_more:true}, {note_id:'n',title:'ok',links_json:'nope',scan_more:true},
+    {note_id:'valid',title:'ok',links_json:link,scan_more:true}];
+  const result=await scanLinkedAuthoredNotes({run:async()=>rows},{user_id:'u',repo_name:'p'},{candidates:[candidate],collisionIdentities:[]});
+  assert.equal(result.status,'incomplete'); assert.ok(result.reasons.includes('note_scan_capped'));
+  assert.ok(result.reasons.includes('note_rows_skipped')); assert.deepEqual(result.items.map(x=>x.id),['note:valid']);
+  const failed=await scanLinkedAuthoredNotes({run:async()=>{throw Error('offline');}},{user_id:'u',repo_name:'p'},
+    {candidates:[candidate],collisionIdentities:[]});
+  assert.equal(failed.status,'unavailable'); assert.deepEqual(failed.reasons,['note_read_failed']);
+});
+
+test('collision identities cover descendants and unobserved line suffixes', async () => {
+  const links = [
+    { type:'symbol', file_path:'src/a.js', qualified_name:'p.src.a.Parent~999.child' },
+    { type:'symbol', file_path:'src/a.js', qualified_name:'p.src.a.Parent.child.grandchild' },
+    { type:'symbol', file_path:'src/a.js', qualified_name:'p.src.a.Other' },
+  ];
+  const result=await scanLinkedAuthoredNotes({run:async()=>[{note_id:'n',title:'t',links_json:JSON.stringify(links)}]},
+    {user_id:'u',repo_name:'p'},{candidates:links.map((x)=>({file_path:x.file_path,qualified_name:x.qualified_name,change:'changed'})),
+      collisionIdentities:[{file_path:'src/a.js',name_path:['p','src','a','Parent']} ]});
+  assert.deepEqual(result.reasons,['files_not_compared']);
+  assert.deepEqual(result.items[0].matches.map((x)=>x.qualified_name),['p.src.a.Other']);
 });
