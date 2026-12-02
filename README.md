@@ -466,6 +466,21 @@ SYNAPTREE_MEMORY_PROJECT=<project> docker compose -f docker-compose.yml -f docke
 
 Map the project first with `synaptree_map_codebase` on `/workspace/<project>`, using the same project name. Leave `SYNAPTREE_MEMORY_PROJECT` unset when `WORKSPACE_DIR` is the project itself. On Linux the folder must be writable by uid 1000.
 
+### Project HTML export
+
+`GET /api/v1/export/html?project=<name>` (bearer auth applies when `SYNAPTREE_TOKEN` is set) returns the code graph as one offline HTML page inside a JSON envelope: `{ filename, html, stats: { nodes, edges, bytes } }`. `filename` is `<project>-graph.html` with every character outside `A-Z a-z 0-9 . _ -` replaced by `_`. The UI button "Export project HTML" saves the file. It covers the whole project, not the visible trace.
+
+Optional filters, which combine with AND:
+
+* `folder` and `file`: repo-relative paths with forward slashes. `..`, absolute paths and drive letters return `400`.
+* `language`: a short language id, for example `ts`.
+* `edge_types`: comma-separated edge types. The default is the call-flow set: `CALLS`, `CALL_REFERENCE`, `USAGE`, `IMPLEMENTS`, `INHERITS`, `USES_TYPE`.
+* `max_nodes` and `max_edges`: may only lower the caps below.
+
+Caps: 2,000 nodes, 5,000 edges and 5 MB of HTML. A breach returns `413` with `{ error, code: "export_too_large", tripped, nodes, edges, limits }` and no partial file. Narrow the export with `folder`, `file`, `language` or `edge_types`. Document-only nodes are excluded.
+
+The file is a read-only snapshot. It contains file paths and symbol names, not source, and it cannot be imported or used to restore a project. A matching MCP tool is not provided yet.
+
 ## Guarded paths and completion scan
 
 Three tools support repository hygiene: `validate_path` checks a root-relative create or modify and records in-root decisions; `get_repo_contracts` returns three pinned manifests; `upsert_manifest` updates the two writable manifests with an `expected_version` check. `manifest/directory-contract` is computed from the validator and read-only. `manifest/shared-primitives` and `manifest/doc-index` live in Neo4j, are seeded when missing, and are versioned. A doc-index entry is required for each newly added Markdown file under `doc/` or `docs/`, and each newly added indexed script under `scripts/`.

@@ -7,7 +7,7 @@ import { DEMO_TRACE, makeBig } from './demo.js';
 const BIG = Number(new URLSearchParams(location.search).get('big')) || 0;
 const START = BIG ? makeBig(BIG) : DEMO_TRACE;
 import { layoutTrace } from './layout.js';
-import { toMermaid, toPng, toSvg, toCsv, download } from './export.js';
+import { toMermaid, toPng, toSvg, toCsv, download, downloadHtmlExport } from './export.js';
 import { ErdTab } from './erd.jsx';
 import { AskPanel } from './ask.jsx';
 import { GraphTab, ArchitectureTab, QueryTab, ChatTab, SyncTab, SettingsTab, DEMO_SYNC } from './tabs.jsx';
@@ -284,10 +284,11 @@ export default function App() {
   const [traceMode,setTraceMode]=useState(()=>new URLSearchParams(location.search).get('mode')?.toLowerCase()==='graph'?'graph':'trace');
   const [graphScope,setGraphScope]=useState(()=>new URLSearchParams(location.search).get('scope')?.toLowerCase()==='project'?'project':'current');
   const [noteGraphAvailable,setNoteGraphAvailable]=useState(false);
+  const [htmlExportAvailable,setHtmlExportAvailable]=useState(false);
   const [project, setProject] = useState('sample-project');
   const [repos, setRepos] = useState(DEMO_SYNC);
   useEffect(() => {
-    fetch('/api/v1/projects').then((r) => (r.ok ? r.json() : Promise.reject())).then((d) => { setNoteGraphAvailable(d.capabilities?.note_graph===true); setRepos((d.projects ?? []).map((p) => ({ project: p.name, files: p.files, indexed: p.files, status: p.stale ? 'stale' : 'up to date', last: p.days_since_sync === 0 ? 'today' : `${p.days_since_sync} days ago`, days_since_sync: p.days_since_sync }))); }).catch(() => {});
+    fetch('/api/v1/projects').then((r) => (r.ok ? r.json() : Promise.reject())).then((d) => { setNoteGraphAvailable(d.capabilities?.note_graph===true); setHtmlExportAvailable(d.capabilities?.html_export===true); setRepos((d.projects ?? []).map((p) => ({ project: p.name, files: p.files, indexed: p.files, status: p.stale ? 'stale' : 'up to date', last: p.days_since_sync === 0 ? 'today' : `${p.days_since_sync} days ago`, days_since_sync: p.days_since_sync }))); }).catch(() => {});
   }, []);
   const repoDeleted = (name) => setRepos((rs) => {
     const left = rs.filter((r) => r.project !== name);
@@ -434,6 +435,13 @@ export default function App() {
     download(await toPng(trace, LANE_COLOR, EDGE_COLOR, theme === 'dark'), `${root.name}-trace.png`);
     flash('PNG saved');
   };
+  // Whole project, not the visible trace: the server applies the caps and returns 413 when the project is too large.
+  const saveProjectHtml = async () => {
+    try {
+      await downloadHtmlExport(`/api/v1/export/html?project=${encodeURIComponent(project)}`);
+      flash('Project HTML saved');
+    } catch (e) { flash(e.message || 'Project HTML export failed'); }
+  };
   const { nodes, edges } = useMemo(() => build(trace, selected, selEdge), [trace, selected, selEdge]);
   const clearSel = () => { setSelected(null); setSelEdge(null); };
   const freezeTraceSnapshot = () => {
@@ -555,6 +563,7 @@ export default function App() {
               <button className="icon" onClick={savePng}>PNG</button>
               <button className="icon" onClick={saveSvg}>SVG</button>
               <button className="icon" onClick={saveCsv}>CSV</button>
+              {htmlExportAvailable && <button className="icon" onClick={saveProjectHtml} title="Whole project as a read-only HTML file, not the visible trace">Export project HTML</button>}
               {note && <span className="ok" role="status">{note}</span>}
             </span>
             <div className="etypes" role="group" aria-label="Collapse lanes">
