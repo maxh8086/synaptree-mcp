@@ -188,7 +188,8 @@ test('a removed class still extended gives removed_symbol from a heritage refere
 test('a changed file whose current text cannot be read is named, and the reply never says clean', async (t) => {
   const outside = await fs.mkdtemp(path.join(os.tmpdir(), 'check-changes-out-'));
   t.after(() => fs.rm(outside, { recursive: true, force: true }));
-  await fs.writeFile(path.join(outside, 'x.js'), 'export const v = 2;\n');
+  // A different size from the committed file: git compares size and whole-second mtime, so an equal size can look unchanged.
+  await fs.writeFile(path.join(outside, 'x.js'), 'export const v = 22222;\n');
   // A directory junction needs no privilege on Windows; the file is then read through the root's edge.
   const { root, base } = await repo(t, { 'src/esc/x.js': 'export const v = 1;\n' });
   await fs.rm(path.join(root, 'src', 'esc'), { recursive: true, force: true });

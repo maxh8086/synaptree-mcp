@@ -346,3 +346,106 @@ test('check_overlap is a registered tool outside CORE_TOOLS, with strict args an
     assert.equal(bad.isError, true);
   }
 });
+
+// Legacy merge-tree (no --write-tree): modify/delete and clean delete.
+async function commitOn(root, name, from, { edit = {}, remove = [] }) {
+  await git(root, ['checkout', '-q', '-B', name, from]);
+  await write(root, edit);
+  for (const file of remove) await git(root, ['rm', '-q', file]);
+  await git(root, ['add', '-A']);
+  await git(root, ['commit', '-qm', name]);
+}
+
+async function modifyDeleteFixture(t) {
+  const { root } = await fixture(t);
+  await commitOn(root, 'doc-modified', 'main', { edit: { 'docs.txt': withLine(lines(10, 'doc'), 3, 'doc 3 edited') } });
+  await commitOn(root, 'doc-deleted', 'main', { remove: ['docs.txt'] });
+  await git(root, ['checkout', '-q', 'main']);
+  return { root };
+}
+
+const legacyGit = (seen = { calls: [], tempDirs: [] }) =>
+  recordingGit(seen, async (args) => (args.includes('--write-tree') ? { code: 129, stdout: '', stderr: 'usage' } : null));
+
+test('legacy merge-tree: a modify/delete conflict is reported in either ref order', async (t) => {
+  const { root } = await modifyDeleteFixture(t);
+  for (const refs of [['doc-modified', 'doc-deleted'], ['doc-deleted', 'doc-modified']]) {
+    const out = await checkOverlap(ctxFor(root), { project: 'p', refs }, { gitRaw: legacyGit() });
+    const p = pairOf(out, refs[0], refs[1]);
+    assert.equal(p.level, 'textual_conflict');
+    assert.equal(p.risk, 'high');
+    assert.deepEqual(p.textual_conflicts, ['docs.txt']);
+    assert.match(out.items.find((i) => i.rule === 'textual_conflict').message, /possible conflict/);
+  }
+});
+
+test('legacy merge-tree: a clean delete against an unrelated change is not a conflict and stays unknown', async (t) => {
+  const { root } = await modifyDeleteFixture(t);
+  const out = await checkOverlap(ctxFor(root), { project: 'p', refs: ['doc-deleted', 'other-a'] }, { gitRaw: legacyGit() });
+  const p = pairOf(out, 'doc-deleted', 'other-a');
+  assert.deepEqual(p.textual_conflicts, []);
+  assert.notEqual(p.level, 'textual_conflict');
+  assert.equal(p.risk, 'unknown');
+  assert.equal(p.risk_reason, 'legacy_unverified');
+  assert.deepEqual(out.items.filter((i) => i.rule === 'textual_conflict'), []);
+});
+
+// Renames: base has f1..f6; rename-one moves f1, rename-many moves all six, rename-other edits src/other.js.
+async function renameFixture(t) {
+  const { root } = await fixture(t);
+  const names = ['f1', 'f2', 'f3', 'f4', 'f5', 'f6'];
+  await write(root, Object.fromEntries(names.map((n) => [`src/${n}.js`, `export const ${n} = 1;\n`])));
+  await git(root, ['add', '-A']);
+  await git(root, ['commit', '-qm', 'files to rename']);
+  await git(root, ['branch', '-f', 'rename-base', 'HEAD']);
+  await git(root, ['checkout', '-q', '-B', 'rename-one', 'rename-base']);
+  await git(root, ['mv', 'src/f1.js', 'src/g1.js']);
+  await git(root, ['commit', '-qm', 'rename one']);
+  await git(root, ['checkout', '-q', '-B', 'rename-many', 'rename-base']);
+  for (const n of names) await git(root, ['mv', `src/${n}.js`, `src/${n.replace('f', 'g')}.js`]);
+  await git(root, ['commit', '-qm', 'rename many']);
+  await git(root, ['checkout', '-q', '-B', 'rename-other', 'rename-base']);
+  await write(root, { 'src/other.js': withLine(lines(10, 'other'), 10, 'other 10 R') });
+  await git(root, ['add', '-A']);
+  await git(root, ['commit', '-qm', 'rename other']);
+  await git(root, ['checkout', '-q', 'main']);
+  return root;
+}
+
+const renameNotes = (out) => out.notes.filter((n) => /renamed |renames not|more renames/.test(n));
+
+test('a rename on one side adds one note that names both paths', async (t) => {
+  const root = await renameFixture(t);
+  const out = await checkOverlap(ctxFor(root), { project: 'p', refs: ['rename-one', 'rename-other'] });
+  assert.ok(out.notes.includes('# rename-one: renamed src/f1.js -> src/g1.js, compared as delete plus add; shared files do not follow renames'));
+  assert.equal(renameNotes(out).length, 1);
+});
+
+test('no rename on either side adds no rename note', async (t) => {
+  const { root } = await fixture(t);
+  const out = await checkOverlap(ctxFor(root), { project: 'p', refs: ['other-a', 'other-b'] });
+  assert.deepEqual(renameNotes(out), []);
+});
+
+test('a rename of a ref in several pairs is noted once', async (t) => {
+  const root = await renameFixture(t);
+  const out = await checkOverlap(ctxFor(root), { project: 'p', refs: ['rename-one', 'rename-other', 'rename-many'] });
+  assert.equal(out.notes.filter((n) => n.startsWith('# rename-one: renamed ')).length, 1);
+});
+
+test('at most five rename notes are listed, then a count of the rest', async (t) => {
+  const root = await renameFixture(t);
+  const out = await checkOverlap(ctxFor(root), { project: 'p', refs: ['rename-many', 'rename-other'] });
+  assert.equal(out.notes.filter((n) => n.includes(': renamed ')).length, 5);
+  assert.ok(out.notes.includes('# +1 more renames not listed'));
+});
+
+test('a failed rename check adds a note and leaves the risk unchanged', async (t) => {
+  const root = await renameFixture(t);
+  const refs = ['rename-one', 'rename-other'];
+  const base = await checkOverlap(ctxFor(root), { project: 'p', refs });
+  const failing = recordingGit({ calls: [], tempDirs: [] }, async (args) => (args.includes('-M') ? { code: 1, stdout: '', stderr: 'boom' } : null));
+  const out = await checkOverlap(ctxFor(root), { project: 'p', refs }, { gitRaw: failing });
+  assert.equal(out.pairs[0].risk, base.pairs[0].risk);
+  assert.equal(out.notes.filter((n) => n === '# rename-one: renames not detected').length, 1);
+});

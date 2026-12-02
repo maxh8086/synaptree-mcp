@@ -19,6 +19,7 @@
 - `GET /api/v1/export/html` and the UI "Export project HTML" button save a whole-project, read-only, offline HTML snapshot of the code graph with `folder`, `file`, `language` and `edge_types` filters. It is capped at 2,000 nodes, 5,000 edges and 5 MB (HTTP 413 beyond that), exposes only file paths and symbol names, and cannot be imported. The MCP tool `export_html` returns stats and a route only.
 - `check_changes` accepts an optional `head` (must be the checked-out commit) and reports the compared base, head and index SHAs, a dirty-tree flag, a per-site caller trust and provenance, and a `summary` for PR review. A stale index forces `clean` to false.
 - `check_overlap` (read-only) reports, for 2 to 4 local refs in one checkout, each pair's merge base, stacking, textual conflicts from `git merge-tree` (high risk), shared files and shared sensitive paths (medium), with `unknown` whenever a check did not run or a file was skipped. Evidence is textual and file-level only; it never reports a pair as safe. Writes go to a temp object directory that is removed afterwards.
+- `check_overlap` lists renames per ref as notes (`# <ref>: renamed <old> -> <new>`, at most 5 then a count). The comparison still treats a rename as delete plus add, so shared files do not follow renames. A failed rename check adds a `renames not detected` note and does not change risk.
 
 - `SYNAPTREE_TOOLS=core|all` (default `all`) limits the MCP tool list to the finding and checking tools. Any other value stops startup. MCP calls now reject unknown arguments; the HTTP API is unchanged.
 - `locate` returns a symbol's code and direct callers in one lookup.
@@ -51,6 +52,7 @@
 - Graph search, traces and snippets refresh the index before reading. Snippets prefer the file on disk.
 
 ### Fixed
+- `check_overlap` legacy `merge-tree` (git before 2.38) now reports a modify/delete conflict when the surviving side differs from the base. A clean delete is still not reported, and the pair stays `unknown`.
 - Scan findings take the rule id from the last `synaptree-` path segment of the Semgrep check id, so a repository folder named `synaptree-*` no longer replaces the rule id.
 
 - A folder that cannot be read, or an empty mounted root, no longer purges its files from the index. After any read error, or when no files are found while the index has some, nothing is deleted and the `index_repository` reply says why in `not_removed`.
