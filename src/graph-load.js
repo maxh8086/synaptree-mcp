@@ -52,11 +52,11 @@ const countEdgesQuery = (f) => `MATCH (a:${ROOT_LABEL} {user_id:$u, repo_name:$r
 const fetchNodesQuery = (f) => `MATCH (n:${ROOT_LABEL} {user_id:$u, repo_name:$r}) WHERE ${nodeWhere('n', f)}
   OPTIONAL MATCH (lf2:File {user_id:$u, repo_name:$r, file_path:n.file_path})
   RETURN n.qualified_name AS qualified_name, n.name AS name, labels(n) AS labels, n.file_path AS file_path,
-  lf2.language AS language, n.start_line AS start_line, n.end_line AS end_line LIMIT $nodeLimit`;
+  lf2.language AS language, n.start_line AS start_line, n.end_line AS end_line LIMIT toInteger($nodeLimit)`;
 const fetchEdgesQuery = (f) => `MATCH (a:${ROOT_LABEL} {user_id:$u, repo_name:$r})-[e]->(b:${ROOT_LABEL} {user_id:$u, repo_name:$r})
   WHERE type(e) IN $types AND ${nodeWhere('a', f)} AND ${nodeWhere('b', f)}
   RETURN a.qualified_name AS \`from\`, b.qualified_name AS \`to\`, type(e) AS type, e.line AS line,
-  e.ambiguous AS ambiguous, e.observed AS observed LIMIT $edgeLimit`;
+  e.ambiguous AS ambiguous, e.observed AS observed LIMIT toInteger($edgeLimit)`;
 
 const toNum = (v) => (v && typeof v.toNumber === 'function' ? v.toNumber() : Number(v ?? 0));
 

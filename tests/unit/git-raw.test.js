@@ -62,3 +62,25 @@ test('git() keeps its contract: trimmed-free stdout on success and null on failu
   assert.match(await git(root, ['rev-parse', 'HEAD']), /^[0-9a-f]{40}\n$/);
   assert.equal(await git(root, ['rev-parse', '--verify', 'no-such-ref^{commit}']), null);
 });
+
+test('gitRaw removes variables listed in unsetEnv from the child environment', async (t) => {
+  const root = await repo(t);
+  const saved = process.env.GIT_DIR;
+  t.after(() => { if (saved === undefined) delete process.env.GIT_DIR; else process.env.GIT_DIR = saved; });
+  process.env.GIT_DIR = path.join(root, 'no-such-dir');
+  const inherited = await gitRaw(root, ['rev-parse', '--is-inside-work-tree']);
+  assert.notEqual(inherited.code, 0);
+  const cleared = await gitRaw(root, ['rev-parse', '--is-inside-work-tree'], { unsetEnv: ['GIT_DIR'] });
+  assert.equal(cleared.code, 0);
+  assert.equal(cleared.stdout.trim(), 'true');
+});
+
+test('gitRaw reports an overrun as outputLimit and not as a timeout', async (t) => {
+  const root = await repo(t);
+  for (const name of ['first-file.txt', 'second-file.txt', 'third-file.txt']) await fs.writeFile(path.join(root, name), 'x');
+  await exec('git', ['-C', root, 'add', '-A']);
+  const res = await gitRaw(root, ['ls-files', '-z'], { maxBuffer: 8 });
+  assert.equal(res.outputLimit, true);
+  assert.equal(res.timedOut, false);
+  assert.notEqual(res.code, 0);
+});

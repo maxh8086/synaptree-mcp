@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { cell, tsv, renderQueryGraph, renderSearchGraph, renderTrace, renderSearchCode, renderSnippet, renderChanges, renderChangeCheck } from '../../src/compact.js';
+import { cell, tsv, renderQueryGraph, renderSearchGraph, renderTrace, renderSearchCode, renderSnippet, renderChanges, renderChangeCheck, renderArchitecture } from '../../src/compact.js';
 
 test('cell: null and undefined become empty string', () => {
   assert.equal(cell(null), '');
@@ -215,4 +215,19 @@ test('renderChangeCheck appends linked notes after the unchanged legacy prefix a
 test('renderChangeCheck omits complete empty notes and prints exceptional empty state', () => {
   assert.equal(renderChangeCheck(changeCheck({ status: 'complete', reasons: [], items: [], omitted: 0 })), 'base main, 1 files changed, 0 blocking\nbase 1234567 head abcdefg index 9876543 | A0 M1 D0 | changed 1 removed 0 callers 0 (trusted 0)');
   assert.equal(renderChangeCheck(changeCheck({ status: 'unavailable', reasons: ['no_base', 'note_read_failed'], items: [], omitted: 0 })), 'base main, 1 files changed, 0 blocking\nbase 1234567 head abcdefg index 9876543 | A0 M1 D0 | changed 1 removed 0 callers 0 (trusted 0)\nlinked authored notes 0\n# linked notes unavailable (no_base, note_read_failed)');
+});
+
+test('renderArchitecture preserves legacy JSON and prints candidate details safely', () => {
+  const legacy = { labels: [], edges: [], languages: [], hotspots: [] };
+  const text = renderArchitecture({ ...legacy, refactor_candidates: {
+    status: 'complete', reason: null, order: 'history', revision: 'abc', window_start: 'start', window_end: 'end',
+    file_total: 1, folder_total: 1, file_median_lines: 4, folder_median_lines: null, omitted_files_without_source_facts: 2,
+    files: [{ path: 'src/\u2028x.js', physical_lines: 4, recent_commits: null, calling_files: 1, called_files: 0 }], folders: [],
+  } });
+  assert.ok(text.startsWith(JSON.stringify(legacy, null, 2)));
+  assert.match(text, /refactor candidates complete order history revision abc window start\.\.end/);
+  assert.ok(text.includes('src/\\u2028x.js'));
+  assert.match(text, /folders 0\/1 median unknown/);
+  assert.match(text, /files omitted without source facts 2/);
+  assert.equal(renderArchitecture(legacy), JSON.stringify(legacy, null, 2));
 });

@@ -70,6 +70,8 @@ get_architecture   What is in this repo?                    One call: counts, la
 detect_changes     Is the index stale?                      Compares the stored commit sha; A/M/D path lines out
 ```
 
+Opt in to `get_architecture` candidates with `include_refactor_candidates: true` for up to 10 files and 10 folders, ranked by recent commits and physical lines with distinct caller/callee file counts. A one-time force re-index backfills source-size facts. If history is unavailable, candidates sort by size; history counts commits matching current paths, so earlier file names are not counted. History is supported only for ordinary full local clones.
+
 ## Graph data model
 
 Every node carries the label `CodeNode` plus a kind label, and the tenant keys `user_id` and `repo_name`.

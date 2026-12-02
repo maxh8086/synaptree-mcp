@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { runTool } from '../../src/mcp.js';
+import { callTool, createMcpServer, runTool } from '../../src/mcp.js';
 import { buildTools } from '../../src/tools.js';
 import { Store } from '../../src/store.js';
 import { Llm } from '../../src/llm.js';
@@ -117,10 +117,10 @@ test('get_architecture returns bounded distinct trusted CALLS fan-in and fan-out
   const fanOut = calls.find((c) => c.cy?.includes('AS callees'));
   assert.match(fanIn.cy, /\[e:CALLS\]->/);
   assert.match(fanIn.cy, /count\(DISTINCT caller\.qualified_name\)/);
-  assert.match(fanIn.cy, /ORDER BY count DESC, qualified_name ASC LIMIT \$hotspotLimit/);
+  assert.match(fanIn.cy, /ORDER BY count DESC, qualified_name ASC LIMIT toInteger\(\$hotspotLimit\)/);
   assert.match(fanOut.cy, /\[e:CALLS\]->/);
   assert.match(fanOut.cy, /count\(DISTINCT callee\.qualified_name\)/);
-  assert.match(fanOut.cy, /ORDER BY count DESC, qualified_name ASC LIMIT \$hotspotLimit/);
+  assert.match(fanOut.cy, /ORDER BY count DESC, qualified_name ASC LIMIT toInteger\(\$hotspotLimit\)/);
   for (const query of [fanIn, fanOut]) {
     assert.equal(query.params.hotspotLimit, 10);
     assert.ok(query.params.testPath);
@@ -313,4 +313,39 @@ test('graph queries and exports omit private refs and preserve edge metadata', a
   let imported;
   ctx.db.importGraph = async (t,nodes,edges) => { imported = edges; };
   await runTool(ctx,'import_graph',{project:'p',data}); assert.deepEqual(imported,[edge]);
+});
+
+test('get_architecture candidate opt-in is isolated and survives candidate failure', async () => {
+  const { ctx, calls } = makeCtx();
+  let stateReads = 0;
+  ctx.db.withReadyIndex = async (_key, work) => work();
+  ctx.db.indexReadState = async () => { stateReads++; if (stateReads > 1) throw new Error('candidate state unavailable'); return { revision: 9 }; };
+  ctx.store.get = () => ({ 'u1/p': { index_sha: 'a'.repeat(40) } });
+  ctx.db.run = async (cy) => { calls.push({ cy }); return []; };
+  const legacy = await runTool(ctx, 'get_architecture', { project: 'p' });
+  const legacyCalls = calls.length;
+  assert.equal(stateReads, 0);
+  await runTool(ctx, 'get_architecture', { project: 'p', include_refactor_candidates: false });
+  assert.equal(calls.length, legacyCalls * 2);
+  assert.equal(stateReads, 0);
+  const omittedText = (await callTool(ctx, 'get_architecture', { project: 'p' })).content[0].text;
+  const falseText = (await callTool(ctx, 'get_architecture', { project: 'p', include_refactor_candidates: false })).content[0].text;
+  assert.equal(falseText, omittedText);
+  assert.equal(stateReads, 0);
+  const result = await runTool(ctx, 'get_architecture', { project: 'p', include_refactor_candidates: true });
+  assert.deepEqual(Object.fromEntries(Object.entries(result).filter(([key]) => key !== 'refactor_candidates')), legacy);
+  assert.equal(result.refactor_candidates.status, 'unavailable');
+  assert.equal(result.refactor_candidates.reason, 'graph_error');
+});
+
+test('get_architecture MCP format is conditional and strict in registered tool schema', async () => {
+  const { ctx } = makeCtx();
+  const tool = buildTools().find(({ name }) => name === 'get_architecture');
+  assert.equal(tool.schema.safeParse({ project: 'p', format: 'compact' }).success, true);
+  assert.equal(tool.schema.safeParse({ project: 'p', format: 'xml' }).success, true);
+  assert.equal((await import('zod')).z.strictObject(tool.schema.shape).safeParse({ project: 'p', extra: true }).success, false); // MCP wraps this shape strictly
+  const invalid = await callTool(ctx, 'get_architecture', { project: 'p', include_refactor_candidates: true, format: 'xml' });
+  assert.equal(invalid.isError, true);
+  const server = createMcpServer(ctx);
+  assert.ok(server);
 });
