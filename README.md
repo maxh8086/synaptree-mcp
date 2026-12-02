@@ -369,7 +369,7 @@ Set `SYNAPTREE_ROOT=/workspace/<repo>` when the server runs in Docker, and `SYNA
 Indexing and graph: `index_repository`, `list_projects`, `index_status`, `snooze_project`,
 `delete_project`, `locate`, `search_graph`, `search_code`, `get_code_snippet`, `trace_path`, `query_graph`
 (read-only, writes return 403), `get_architecture`, `get_graph_schema`, `detect_changes`,
-`manage_adr`, `ingest_traces`, `annotate_element`, `get_annotations`, `export_graph`, `import_graph`.
+`manage_adr`, `ingest_traces`, `annotate_element`, `get_annotations`, `export_graph`, `export_html`, `import_graph`.
 
 `export_graph` returns a project's nodes, edges and annotations as portable JSON
 (`synaptree-export/1`; embeddings and tenant ids are stripped). `import_graph` loads that JSON into
@@ -478,6 +478,10 @@ Optional filters, which combine with AND:
 * `max_nodes` and `max_edges`: may only lower the caps below.
 
 Caps: 2,000 nodes, 5,000 edges and 5 MB of HTML. A breach returns `413` with `{ error, code: "export_too_large", tripped, nodes, edges, limits }` and no partial file. Narrow the export with `folder`, `file`, `language` or `edge_types`. Document-only nodes are excluded.
+
+The HTML carries the index identity in its data block as `index: { sha, indexed_at }` (the indexed commit and the last sync time in ms, or `null` when unknown), and the viewer banner shows the short sha.
+
+The MCP tool `export_html` (deferred: not in the `core` profile) takes the same arguments as the route (`project`, `folder`, `file`, `language`, `edge_types`, `max_nodes`, `max_edges`) and returns `{ filename, stats: { nodes, edges, bytes }, index, route, note }`. It never returns the HTML, which can be up to 5 MB; open `route` to download the file. A cap breach fails with the same `export_too_large` error.
 
 The file is a read-only snapshot. It contains file paths and symbol names, not source, and it cannot be imported or used to restore a project. A matching MCP tool is not provided yet.
 

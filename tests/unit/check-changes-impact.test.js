@@ -7,6 +7,9 @@ import { promisify } from 'node:util';
 import { execFile, execFileSync } from 'node:child_process';
 import { checkChanges } from '../../src/check-changes.js';
 import { renderChangeCheck } from '../../src/compact.js';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { createMcpServer } from '../../src/mcp.js';
 
 const exec = promisify(execFile);
 const short = (sha) => sha.slice(0, 7);
@@ -177,4 +180,22 @@ test('the compact renderer prints the evidence line after the header, and caller
   assert.equal(text.split('\n')[1], `base ${sha} head ${sha} index ${sha} | A1 M1 D1 | changed 1 removed 2 callers 2 (trusted 1)`);
   assert.match(text, /^INFO caller src\/use\.js:2 uses f \(changed in src\/lib\.js\) \[trusted\]$/m);
   assert.match(text, /^INFO caller src\/app\.js:5 uses f \(changed in src\/lib\.js\) \[untrusted\]$/m);
+});
+
+test('MCP check_changes rejects unknown arguments by name and reports a bad head as invalid_head', async (t) => {
+  const { root, base } = await repo(t);
+  const server = createMcpServer({ ...ctxFor(root, { baseline: base }), cfg: { tools: 'core' } });
+  const client = new Client({ name: 'check-changes-test', version: '0.0.0' });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await server.connect(b);
+  await client.connect(a);
+  t.after(async () => { await client.close(); await server.close(); });
+  const unknown = await client.callTool({ name: 'check_changes', arguments: { project: 'p', bogus_arg: 1 } });
+  assert.equal(unknown.isError, true);
+  assert.match(JSON.stringify(unknown.content), /bogus_arg/);
+  const badHead = await client.callTool({ name: 'check_changes', arguments: { project: 'p', head: 'not-a-commit' } });
+  assert.equal(badHead.isError, true);
+  const body = JSON.parse(badHead.content[0].text);
+  assert.equal(body.code, 'invalid_head');
+  assert.doesNotMatch(badHead.content[0].text, /Unrecognized/);
 });

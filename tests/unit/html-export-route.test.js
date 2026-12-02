@@ -56,6 +56,18 @@ test('export/html: 200 with the JSON envelope and a sanitised filename', async (
   } finally { s.close(); }
 });
 
+test('export/html: the data block carries the index sha and sync time from the project meta', async () => {
+  const { ctx } = makeCtx({ p: { nodes: [fnNode('a')], edges: [] } });
+  ctx.store.update('projects', (all) => { all['u1/p'] = { root: '/repo', index_sha: 'abcdef1234567890', last_sync: 1700000000000 }; return all; });
+  const s = await serve(ctx);
+  try {
+    const body = await (await get(s, 'project=p')).json();
+    const payload = JSON.parse(/<script type="application\/json" id="data">([\s\S]*?)<\/script>/.exec(body.html)[1]);
+    assert.deepEqual(payload.index, { sha: 'abcdef1234567890', indexed_at: 1700000000000 });
+    assert.match(body.html, /id="index"/);
+  } finally { s.close(); }
+});
+
 test('export/html: project is required and bearer auth applies', async () => {
   const { ctx } = makeCtx({ p: { nodes: [fnNode('a')], edges: [] } });
   ctx.cfg.token = 'tok-123';
@@ -114,16 +126,61 @@ test('export/html: unsafe folder and file paths return 400', async () => {
   } finally { s.close(); }
 });
 
-test('export/html: the export_html tool is not in either MCP tool profile', async () => {
-  for (const tools of ['all', 'core']) {
-    const server = createMcpServer({ cfg: { tools } });
-    const client = new Client({ name: 'route-test', version: '0.0.0' });
-    const [a, b] = InMemoryTransport.createLinkedPair();
-    await server.connect(b);
-    await client.connect(a);
-    const { tools: listed } = await client.listTools();
-    assert.ok(!listed.some((t) => t.name === 'export_html'), `${tools} profile lists export_html`);
-    await client.close();
-    await server.close();
-  }
+async function connectTools(ctx) {
+  const server = createMcpServer(ctx);
+  const client = new Client({ name: 'export-html-test', version: '0.0.0' });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await server.connect(b);
+  await client.connect(a);
+  return { client, close: async () => { await client.close(); await server.close(); } };
+}
+
+test('export_html is deferred: absent from the core profile and present in all', async () => {
+  const names = async (tools) => {
+    const { client, close } = await connectTools({ cfg: { tools } });
+    try { return (await client.listTools()).tools.map((t) => t.name); } finally { await close(); }
+  };
+  assert.ok(!(await names('core')).includes('export_html'));
+  assert.ok((await names('all')).includes('export_html'));
+});
+
+test('export_html returns filename, stats, index and the route, never the HTML', async () => {
+  const { ctx } = makeCtx({ p: { nodes: [fnNode('a'), fnNode('b')], edges: [call('src/a.js::a', 'src/b.js::b')] } });
+  ctx.store.update('projects', (all) => { all['u1/p'] = { root: '/repo', index_sha: 'abcdef1234567890', last_sync: 1700000000000 }; return all; });
+  const { client, close } = await connectTools({ ...ctx, cfg: { tools: 'all' } });
+  try {
+    const res = await client.callTool({ name: 'export_html', arguments: { project: 'p', folder: 'src', edge_types: ['CALLS'], max_nodes: 10 } });
+    assert.notEqual(res.isError, true, res.content[0]?.text);
+    const out = JSON.parse(res.content[0].text);
+    assert.equal('html' in out, false);
+    assert.equal(out.filename, 'p-graph.html');
+    assert.equal(out.stats.nodes, 2);
+    assert.equal(out.stats.edges, 1);
+    assert.ok(out.stats.bytes > 0);
+    assert.deepEqual(out.index, { sha: 'abcdef1234567890', indexed_at: 1700000000000 });
+    assert.equal(out.route, '/api/v1/export/html?project=p&folder=src&edge_types=CALLS&max_nodes=10');
+    assert.match(out.note, /HTTP route/);
+  } finally { await close(); }
+});
+
+test('export_html passes a cap breach through as HTTP 413 with code export_too_large', async () => {
+  const { ctx } = makeCtx({ p: { nodes: [fnNode('a'), fnNode('b'), fnNode('c')], edges: [] } });
+  const { client, close } = await connectTools({ ...ctx, cfg: { tools: 'all' } });
+  try {
+    const res = await client.callTool({ name: 'export_html', arguments: { project: 'p', max_nodes: 2 } });
+    assert.equal(res.isError, true);
+    const body = JSON.parse(res.content[0].text);
+    assert.equal(body.status, 413);
+    assert.equal(body.code, 'export_too_large');
+  } finally { await close(); }
+});
+
+test('export_html rejects an unknown argument by name', async () => {
+  const { ctx } = makeCtx({ p: { nodes: [], edges: [] } });
+  const { client, close } = await connectTools({ ...ctx, cfg: { tools: 'all' } });
+  try {
+    const res = await client.callTool({ name: 'export_html', arguments: { project: 'p', bogus_arg: 1 } });
+    assert.equal(res.isError, true);
+    assert.match(JSON.stringify(res.content), /bogus_arg/);
+  } finally { await close(); }
 });

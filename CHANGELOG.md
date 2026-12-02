@@ -16,7 +16,7 @@
 - Note reads now include an on-demand read-only projection of tracked `README.md` and Markdown under `docs/`, with stable path IDs, wikilink and relative-link resolution, duplicate heading anchors, generation-bound cursors, bounded outgoing/backlink pages, canonical Git ADR aliases, and explicit unresolved, ambiguous, archived, and code-index pending symbol states. Incomplete source scans remain visible in read freshness.
 - Authored-note symbol links now resolve by exact path and qualified name in a ready, fresh code index, with bounded canonical source metadata and code-revision-bound outgoing cursors. `locate` returns bounded reverse links from active authored-note metadata, with capped scans and explicit partial coverage; note bodies and legacy ADRs are not scanned.
 - The UI now has Trace and Graph modes in the same workspace, with a deterministic network view for the current filtered trace and whole-project note browsing through bounded, generation-bound API pages. The prior Graph table is labeled Table and remains available through its old `tab=Graph` URL.
-- `GET /api/v1/export/html` and the UI "Export project HTML" button save a whole-project, read-only, offline HTML snapshot of the code graph with `folder`, `file`, `language` and `edge_types` filters. It is capped at 2,000 nodes, 5,000 edges and 5 MB (HTTP 413 beyond that), exposes only file paths and symbol names, and cannot be imported. No MCP tool yet.
+- `GET /api/v1/export/html` and the UI "Export project HTML" button save a whole-project, read-only, offline HTML snapshot of the code graph with `folder`, `file`, `language` and `edge_types` filters. It is capped at 2,000 nodes, 5,000 edges and 5 MB (HTTP 413 beyond that), exposes only file paths and symbol names, and cannot be imported. The MCP tool `export_html` returns stats and a route only.
 - `check_changes` accepts an optional `head` (must be the checked-out commit) and reports the compared base, head and index SHAs, a dirty-tree flag, a per-site caller trust and provenance, and a `summary` for PR review. A stale index forces `clean` to false.
 
 - `SYNAPTREE_TOOLS=core|all` (default `all`) limits the MCP tool list to the finding and checking tools. Any other value stops startup. MCP calls now reject unknown arguments; the HTTP API is unchanged.
@@ -33,6 +33,7 @@
 - Guardrails: new tools `get_scoped_node`, `claim_task` and `finish_project`, and a new terminal `complete` phase, reachable only from `implementation`.
 - Guardrails: decision scope (`doc` or `project`), `applies_to` on `record_decision`, and `decisions` on `create_doc` and `link_doc`, with an orphan gate (`orphan_decisions`, `unmanifested_docs`). Legacy decisions without a scope count as project-scoped.
 - Guardrails: task claim leases (default 900 s) with `agent_id`, a `force` override with `reason` on `manage_ledger`, and marker aliases `[ ]`, `[/]`, `[x]` for ledger status.
+- New deferred MCP tool `export_html` (not in the `core` profile) takes the export route's filters and returns `filename`, `stats`, `index`, the download `route` and a note, never the HTML. The HTML data block and viewer banner now carry the index identity (`index.sha`, `indexed_at`).
 
 ### Changed
 
