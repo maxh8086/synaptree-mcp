@@ -331,15 +331,23 @@ test('a failed blob read is read_failed: unknown', async (t) => {
   assert.equal(out.pairs[0].risk, 'unknown');
 });
 
-test('a symlink mode on a supported path is not_regular and does not change risk', async (t) => {
+test('a symlink mode on a supported path is not_regular; the import check cannot read it either, so the pair is unknown', async (t) => {
   const { root, branch } = await repo(t, { 'src/calc.js': CALC });
   await branch('nr-a', 'main', { 'src/calc.js': replaceOnce(CALC, 'return items.length;', 'return 1;') });
   await branch('nr-b', 'main', { 'src/calc.js': `// sums items\n${CALC}` });
-  const gitImpl = recordingGit({ calls: [], tempDirs: [] }, async (args) => (args[0] === 'ls-tree' && args.includes('src/calc.js')
-    ? { code: 0, stdout: '120000 blob 0000000000000000000000000000000000000000\tsrc/calc.js\0', stderr: '' } : null));
+  // The commit listing (ls-tree -r -l) is the only mode source: rewrite src/calc.js to a symlink mode in every listing.
+  const gitImpl = recordingGit({ calls: [], tempDirs: [] }, async (args, opts) => {
+    if (args[0] !== 'ls-tree' || !args.includes('-l')) return null;
+    const real = await gitRaw(root, args, opts);
+    const stdout = real.stdout.split('\0').map((r) => (r.endsWith('\tsrc/calc.js') ? r.replace(/^100644 /, '120000 ') : r)).join('\0');
+    return { ...real, stdout };
+  });
   const out = await checkOverlap(ctxFor(root), { project: 'p', refs: ['nr-a', 'nr-b'] }, { gitRaw: gitImpl });
   assert.deepEqual(out.pairs[0].symbols_not_compared, [{ file: 'src/calc.js', reason: 'not_regular' }]);
-  assert.equal(out.pairs[0].risk, 'low');
+  // Both passes read the same listing now, so the import pass sees the symlink too and cannot read the module.
+  assert.equal(out.pairs[0].order_hint_status, 'incomplete');
+  assert.equal(out.pairs[0].risk, 'unknown');
+  assert.equal(out.pairs[0].risk_reason, 'imports_not_checked');
 });
 
 test('a binary shared file is binary for symbols; a binary JavaScript file leaves the import check unfinished, so the pair is unknown', async (t) => {
@@ -515,7 +523,7 @@ test('an added export and a new import: the exporting ref goes first, in both re
   const { root, branch } = await repo(t, { 'lib/api.js': IMP_API, 'docs.txt': 'doc\n' });
   await branch('imp-a', 'main', { 'lib/api.js': IMP_API_LOAD });
   await branch('imp-b', 'main', { 'src/page.js': IMP_PAGE });
-  const hint = { first: 'imp-a', then: 'imp-b', reason: 'imports_added_export', evidence: [evidence('lib/api.js', 'loadUser', 'src/page.js')] };
+  const hint = { first: 'imp-a', then: 'imp-b', reason: 'imports_added_export', evidence: [evidence('lib/api.js', 'loadUser', 'src/page.js')], evidence_truncated: false };
   const forward = await checkOverlap(ctxFor(root), { project: 'p', refs: ['imp-a', 'imp-b'] });
   assert.deepEqual(forward.pairs[0].order_hint, hint);
   assert.equal(forward.pairs[0].order_hint_status, 'from_import');
@@ -658,6 +666,7 @@ test('a stacked pair keeps its stacking hint and gets no import analysis', async
   assert.deepEqual(out.pairs[0].order_hint, { first: 'imp-stack-a', then: 'imp-stack-b', reason: 'stacked' });
   assert.equal(out.pairs[0].order_hint_status, 'from_stacking');
   assert.equal(out.pairs[0].imports_removed_symbols, null);
+  assert.equal(out.pairs[0].imports_removed_symbols_truncated, false);
 });
 
 test('the compact render shows the import hint and the removed-import warning', async (t) => {
@@ -871,4 +880,63 @@ test('git calls for the import pass are bounded: one listing per commit and at m
   assert.ok(count((a) => a[0] === 'ls-tree') <= 3, `ls-tree calls: ${count((a) => a[0] === 'ls-tree')}`);
   assert.equal(count((a) => a[0] === 'cat-file' && a[1] === '-s'), 0);
   assert.ok(count((a) => a[0] === 'cat-file' && a[1] === 'blob') <= 2 * changedJs, `blob reads: ${count((a) => a[0] === 'cat-file' && a[1] === 'blob')}`);
+});
+
+// ---- caps on removed-import and order-evidence lists ------------------------------------------------
+
+const names101 = Array.from({ length: 101 }, (_, i) => `f${i}`);
+const exportAll = () => names101.map((n, i) => `export function ${n}() {\n  return ${i};\n}\n`).join('');
+const importAll = () => `import { ${names101.join(', ')} } from '../lib/api.js';\n\nexport const page = f0;\n`;
+
+test('removed imports are capped at 100 per pair; level, risk and status still count every removal', async (t) => {
+  const { root, branch } = await repo(t, { 'lib/api.js': exportAll() });
+  await branch('rm-a', 'main', { 'lib/api.js': 'export const keep = 1;\n' });
+  await branch('rm-b', 'main', { 'src/page.js': importAll() });
+  const out = await checkOverlap(ctxFor(root), { project: 'p', refs: ['rm-a', 'rm-b'], max_findings: 100 });
+  const p = out.pairs[0];
+  assert.equal(p.imports_removed_symbols.length, 100);
+  assert.equal(p.imports_removed_symbols_truncated, true);
+  assert.equal(p.level, 'imports_removed_symbol');
+  assert.equal(p.risk, 'medium');
+  assert.equal(p.risk_reason, 'imports_removed_symbol');
+  assert.equal(p.order_hint_status, 'removed_import');
+  assert.equal(out.items.filter((i) => i.rule === 'imports_removed_symbol').length, 100);
+  assert.match(C.renderOverlapCheck(out), /^imports of removed symbols: more not listed \(cap 100 per pair\)$/m);
+});
+
+test('order evidence is capped at 100 per hint; the order, level and risk are unchanged', async (t) => {
+  const { root, branch } = await repo(t, { 'lib/api.js': 'export const keep = 1;\n' });
+  await branch('ev-a', 'main', { 'lib/api.js': exportAll() });
+  await branch('ev-b', 'main', { 'src/page.js': importAll() });
+  const out = await checkOverlap(ctxFor(root), { project: 'p', refs: ['ev-a', 'ev-b'] });
+  const p = out.pairs[0];
+  assert.equal(p.order_hint_status, 'from_import');
+  assert.equal(p.order_hint.first, 'ev-a');
+  assert.equal(p.order_hint.then, 'ev-b');
+  assert.equal(p.order_hint.evidence.length, 100);
+  assert.equal(p.order_hint.evidence_truncated, true);
+  assert.equal(p.level, 'none');
+  assert.equal(p.risk, 'low');
+  assert.match(C.renderOverlapCheck(out), /^order evidence: more not listed \(cap 100 per pair\)$/m);
+});
+
+// ---- one listing per commit, one blob read per file across both passes ----------------------------
+
+test('the symbol and import passes share one listing per commit and read each blob at most once', async (t) => {
+  const S1 = 'export function s() {\n  return 1;\n}\n';
+  const { root, branch } = await repo(t, { 'lib/api.js': IMP_API, 'src/shared.js': S1 });
+  await branch('sh-a', 'main', { 'lib/api.js': IMP_API_LOAD, 'src/shared.js': S1.replace('return 1;', 'return 2;') });
+  await branch('sh-b', 'main', { 'src/shared.js': S1.replace('return 1;', 'return 3;'), 'src/page.js': IMP_PAGE });
+  const calls = [];
+  const counting = async (dir, args, opts) => { calls.push(args); return gitRaw(dir, args, opts); };
+  const out = await checkOverlap(ctxFor(root), { project: 'p', refs: ['sh-a', 'sh-b'] }, { gitRaw: counting });
+  assert.deepEqual(out.pairs[0].shared_symbols, [sym('src/shared.js', 's', 'modified', 'modified')]);
+  assert.equal(out.pairs[0].order_hint_status, 'from_import');
+  const listings = calls.filter((a) => a[0] === 'ls-tree');
+  assert.equal(listings.length, 3, listings.map((a) => a.join(' ')).join('\n'));
+  assert.ok(listings.every((a) => a[1] === '-r' && a[2] === '-l'), 'every listing is ls-tree -r -l');
+  assert.equal(new Set(listings.map((a) => a[4])).size, 3, 'each commit is listed once');
+  assert.equal(calls.filter((a) => a[0] === 'cat-file' && a[1] === '-s').length, 0);
+  const blobs = calls.filter((a) => a[0] === 'cat-file' && a[1] === 'blob').map((a) => a[2]);
+  assert.equal(new Set(blobs).size, blobs.length, `blob reads repeat: ${blobs.join(' ')}`);
 });
