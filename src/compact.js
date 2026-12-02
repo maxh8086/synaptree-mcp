@@ -185,11 +185,16 @@ export function renderLocate(o) {
 }
 
 // check_changes: header, notes, then findings (already ordered) cut at max_findings.
+const sha7 = (sha) => (sha ? sha.slice(0, 7) : 'none');
+
 export function renderChangeCheck(o) {
   const head = `base ${o.base ?? 'unknown'}, ${o.files ?? 'unknown'} files changed, ${o.clean ? 'clean' : `${o.blocking} blocking`}`;
-  const lines = [head, ...(o.notes ?? [])];
+  const s = o.summary;
+  const evidence = `base ${sha7(o.base_sha)} head ${sha7(o.head_sha)} index ${sha7(o.index_sha)} | A${s.files.A} M${s.files.M} D${s.files.D} | ` +
+    `changed ${s.symbols_changed} removed ${s.symbols_removed} callers ${s.callers} (trusted ${s.callers_by_trust.trusted})`;
+  const lines = [head, evidence, ...(o.notes ?? [])];
   const shown = o.items.slice(0, o.max_findings);
-  for (const i of shown) lines.push([i.severity, i.rule, i.where, i.message].filter(Boolean).join(' '));
+  for (const i of shown) lines.push([i.severity, i.rule, i.where, i.message].filter(Boolean).join(' ') + (i.call_trust ? ` [${i.call_trust}]` : ''));
   if (o.items.length > shown.length) lines.push(`# +${o.items.length - shown.length} more, raise max_findings`);
   return lines.join('\n');
 }

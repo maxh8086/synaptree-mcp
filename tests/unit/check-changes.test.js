@@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { checkChanges } from '../../src/check-changes.js';
 import { renderChangeCheck } from '../../src/compact.js';
 import { runCompletionGate } from '../../src/scan-gate.js';
@@ -17,6 +17,10 @@ const exec = promisify(execFile);
 const short = (sha) => sha.slice(0, 7);
 const stubScan = { scan: async (_root, files) => ({ findings: [], scanned: files.filter((f) => f.status !== 'D').map((f) => f.path) }) };
 const refreshOk = async () => ({ refreshed: true });
+const ZERO = 'A0 M0 D0 | changed 0 removed 0 callers 0 (trusted 0)';
+const ev = (sha, counts) => `base ${short(sha)} head ${short(sha)} index ${short(sha)} | ${counts}`;
+const DIRTY = '# working tree has uncommitted changes; symbols compared from disk';
+const headOf = (root) => (root ? execFileSync('git', ['-C', root, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim() : null);
 
 async function write(root, files) {
   for (const [file, text] of Object.entries(files)) {
@@ -40,12 +44,12 @@ async function repo(t, files = {}) {
 }
 
 // In-memory stand-ins: the project store, guardrail state (read-only) and the graph queries used here.
-function ctxFor(root, { baseline, rows = {}, updates = [], gate = stubScan } = {}) {
+function ctxFor(root, { baseline, rows = {}, updates = [], gate = stubScan, index_sha = headOf(root) } = {}) {
   const guard = baseline ? { 'u/p': { baseline, phase: 'implementation' } } : {};
   return {
     tenant: { user_id: 'u' }, cfg: {}, gate,
     store: {
-      get: (k, d) => (k === 'projects' ? { 'u/p': { root } } : k === 'guardrails' ? guard : d),
+      get: (k, d) => (k === 'projects' ? { 'u/p': { root, index_sha } } : k === 'guardrails' ? guard : d),
       update: () => updates.push('update'),
     },
     db: {
@@ -70,7 +74,7 @@ test('an explicit base must resolve to a commit', async (t) => {
 
 test('no stored baseline: the first line names the base, the second says finish will block, never clean', async (t) => {
   const { root, base } = await repo(t);
-  const expected = `base ${short(base)}, 0 files changed, 0 blocking\n# no baseline: finish_project will block`;
+  const expected = `base ${short(base)}, 0 files changed, 0 blocking\n${ev(base, ZERO)}\n# no baseline: finish_project will block`;
   assert.equal(renderChangeCheck(await checkChanges(ctxFor(root), { project: 'p' }, refreshOk)), expected);
   assert.equal(renderChangeCheck(await checkChanges(ctxFor(root), { project: 'p', base }, refreshOk)), expected);
 });
@@ -78,21 +82,21 @@ test('no stored baseline: the first line names the base, the second says finish 
 test('a stored baseline with no changes is clean', async (t) => {
   const { root, base } = await repo(t);
   const text = renderChangeCheck(await checkChanges(ctxFor(root, { baseline: base }), { project: 'p' }, refreshOk));
-  assert.equal(text, `base ${short(base)}, 0 files changed, clean`);
+  assert.equal(text, `base ${short(base)}, 0 files changed, clean\n${ev(base, ZERO)}`);
 });
 
 test('a refresh failure is named and blocks the word clean', async (t) => {
   const { root, base } = await repo(t);
   const boom = async () => { throw new Error('boom'); };
   const text = renderChangeCheck(await checkChanges(ctxFor(root, { baseline: base }), { project: 'p' }, boom));
-  assert.equal(text, `base ${short(base)}, 0 files changed, 0 blocking\n# index not refreshed: boom`);
+  assert.equal(text, `base ${short(base)}, 0 files changed, 0 blocking\n${ev(base, ZERO)}\n# index not refreshed: boom`);
 });
 
 test('gate findings are ordered, counted in full and cut by max_findings', async (t) => {
   const { root, base } = await repo(t);
   await write(root, { 'docs/a.md': '# a\n', 'docs/b.md': '# b\n' });
   const text = renderChangeCheck(await checkChanges(ctxFor(root, { baseline: base }), { project: 'p', max_findings: 1 }, refreshOk));
-  assert.equal(text, `base ${short(base)}, 2 files changed, 2 blocking\nERROR manifest_outdated docs/a.md add it to the doc index\n# +1 more, raise max_findings`);
+  assert.equal(text, `base ${short(base)}, 2 files changed, 2 blocking\n${ev(base, 'A2 M0 D0 | changed 0 removed 0 callers 0 (trusted 0)')}\n${DIRTY}\nERROR manifest_outdated docs/a.md add it to the doc index\n# +1 more, raise max_findings`);
 });
 
 test('duplicate bodies are still reported when Semgrep cannot run, and the scan failure still blocks', async (t) => {
@@ -120,7 +124,7 @@ test('a removed name that is still referenced gives WARNING removed_symbol at th
   await write(root, { 'src/lib.js': 'export const other = 1;\n' });
   const rows = { refs: [{ file_path: 'src/use.js', refs: JSON.stringify({ v: REFS_VERSION, pending: [{ kind: 'call', name: 'gone', line: 2, from: -1, receiverState: 'absent', receiverSegments: [] }], imports: [] }) }] };
   const text = renderChangeCheck(await checkChanges(ctxFor(root, { baseline: base, rows }), { project: 'p' }, refreshOk));
-  assert.equal(text, `base ${short(base)}, 1 files changed, 0 blocking\nWARNING removed_symbol src/use.js:2 gone no longer defined`);
+  assert.equal(text, `base ${short(base)}, 1 files changed, 0 blocking\n${ev(base, 'A0 M1 D0 | changed 0 removed 1 callers 0 (trusted 0)')}\n${DIRTY}\nWARNING removed_symbol src/use.js:2 gone no longer defined`);
 });
 
 test('a changed symbol lists its callers outside the changed files as INFO and writes nothing', async (t) => {
@@ -135,7 +139,7 @@ test('a changed symbol lists its callers outside the changed files as INFO and w
     { file_path: 'src/use.js', name: 'use', start_line: 1, line: 2, lines: null },
   ] };
   const text = renderChangeCheck(await checkChanges(ctxFor(root, { baseline: base, rows, updates }), { project: 'p' }, refreshOk));
-  assert.equal(text, `base ${short(base)}, 1 files changed, 0 blocking\nINFO caller src/use.js:2 uses f (changed in src/lib.js)`);
+  assert.equal(text, `base ${short(base)}, 1 files changed, 0 blocking\n${ev(base, 'A0 M1 D0 | changed 1 removed 0 callers 1 (trusted 0)')}\n${DIRTY}\nINFO caller src/use.js:2 uses f (changed in src/lib.js) [untrusted]`);
   assert.deepEqual(updates, []);
 });
 
@@ -151,7 +155,7 @@ test('CRLF on disk does not make unchanged symbols look changed', async (t) => {
   await write(root, { 'src/crlf.js': 'export function f() {\r\n  return 1;\r\n}\r\nexport function g() {\r\n  return 3;\r\n}\r\n' });
   const rows = { callers: [{ file_path: 'src/use.js', start_line: 1, line: 2, lines: null }] };
   const text = renderChangeCheck(await checkChanges(ctxFor(root, { baseline: base, rows }), { project: 'p' }, refreshOk));
-  assert.equal(text, `base ${short(base)}, 1 files changed, 0 blocking\nINFO caller src/use.js:2 uses g (changed in src/crlf.js)`);
+  assert.equal(text, `base ${short(base)}, 1 files changed, 0 blocking\n${ev(base, 'A0 M1 D0 | changed 1 removed 0 callers 1 (trusted 0)')}\n${DIRTY}\nINFO caller src/use.js:2 uses g (changed in src/crlf.js) [untrusted]`);
 });
 
 test('an edit past 8192 characters of a symbol is still compared', async (t) => {
@@ -160,7 +164,7 @@ test('an edit past 8192 characters of a symbol is still compared', async (t) => 
   await write(root, { 'src/big.js': `export function f() {\n${pad}  return 2;\n}\n` });
   const rows = { callers: [{ file_path: 'src/use.js', start_line: 1, line: 2, lines: null }] };
   const text = renderChangeCheck(await checkChanges(ctxFor(root, { baseline: base, rows }), { project: 'p' }, refreshOk));
-  assert.equal(text, `base ${short(base)}, 1 files changed, 0 blocking\nINFO caller src/use.js:2 uses f (changed in src/big.js)`);
+  assert.equal(text, `base ${short(base)}, 1 files changed, 0 blocking\n${ev(base, 'A0 M1 D0 | changed 1 removed 0 callers 1 (trusted 0)')}\n${DIRTY}\nINFO caller src/use.js:2 uses f (changed in src/big.js) [untrusted]`);
 });
 
 test('a removed call with a real call reference gives removed_symbol', async (t) => {
@@ -169,7 +173,7 @@ test('a removed call with a real call reference gives removed_symbol', async (t)
   await write(root, { 'src/lib.js': 'export const other = 1;\n' });
   const rows = { refs: [{ file_path: 'src/use.js', refs: await refsOf('src/use.js', useSrc) }] };
   const text = renderChangeCheck(await checkChanges(ctxFor(root, { baseline: base, rows }), { project: 'p' }, refreshOk));
-  assert.equal(text, `base ${short(base)}, 1 files changed, 0 blocking\nWARNING removed_symbol src/use.js:2 gone no longer defined`);
+  assert.equal(text, `base ${short(base)}, 1 files changed, 0 blocking\n${ev(base, 'A0 M1 D0 | changed 0 removed 1 callers 0 (trusted 0)')}\n${DIRTY}\nWARNING removed_symbol src/use.js:2 gone no longer defined`);
 });
 
 test('a removed class still extended gives removed_symbol from a heritage reference', async (t) => {
@@ -178,7 +182,7 @@ test('a removed class still extended gives removed_symbol from a heritage refere
   await write(root, { 'src/lib.js': 'export const other = 1;\n' });
   const rows = { refs: [{ file_path: 'src/use.js', refs: await refsOf('src/use.js', useSrc) }] };
   const text = renderChangeCheck(await checkChanges(ctxFor(root, { baseline: base, rows }), { project: 'p' }, refreshOk));
-  assert.equal(text, `base ${short(base)}, 1 files changed, 0 blocking\nWARNING removed_symbol src/use.js:2 Base no longer defined`);
+  assert.equal(text, `base ${short(base)}, 1 files changed, 0 blocking\n${ev(base, 'A0 M1 D0 | changed 0 removed 1 callers 0 (trusted 0)')}\n${DIRTY}\nWARNING removed_symbol src/use.js:2 Base no longer defined`);
 });
 
 test('a changed file whose current text cannot be read is named, and the reply never says clean', async (t) => {

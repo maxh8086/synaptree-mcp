@@ -1,6 +1,6 @@
 // check_changes: findings for the changes since a base. Read-only: no guardrail, scan or baseline writes.
 import { ROOT_LABEL, currentRefs } from './constants.js';
-import { HttpError, meta, refreshIndex } from './refresh.js';
+import { HttpError, headSha, meta, refreshIndex } from './refresh.js';
 import { git } from './git.js';
 import { readLines } from './locate.js';
 import { langForFile } from './langs.js';
@@ -8,11 +8,14 @@ import { extractSource } from './indexer.js';
 import { buildFile } from './linker.js';
 import { getState } from './guardrails.js';
 import { runCompletionGate, utilDirExists } from './scan-gate.js';
+import { callTrustOf, provenanceOf } from './edge-evidence.js';
 
 const scope = 'user_id:$u, repo_name:$r';
 const symbols = 'NOT n:File AND NOT n:Folder AND NOT n:Project';
 const NOT_SYMBOL = new Set(['Project', 'Folder', 'File', 'Route']);
 const RANK = { ERROR: 0, WARNING: 1, INFO: 2 };
+const TRUST_RANK = { trusted: 1, untrusted: 0 };
+const FILE_KIND = { A: 'A', M: 'M', D: 'D', T: 'M' };
 const singleLine = (text) => String(text ?? '').replace(/\s+/g, ' ').trim();
 const clip = (text, n = 200) => singleLine(text).slice(0, n);
 const short = (sha) => sha.slice(0, 7);
@@ -29,7 +32,7 @@ async function symbolsOf(ctx, project, file, source) {
   } catch { return null; }
 }
 
-export async function checkChanges(ctx, { project, base, max_findings = 20 }, refresh = refreshIndex) {
+export async function checkChanges(ctx, { project, base, head, max_findings = 20 }, refresh = refreshIndex) {
   const u = ctx.tenant.user_id;
   const root = meta(ctx, project).root ?? null;
   const state = getState(ctx, project);
@@ -37,13 +40,25 @@ export async function checkChanges(ctx, { project, base, max_findings = 20 }, re
     if (!root) throw new HttpError(400, 'workspace root is unavailable', { code: 'invalid_base' });
     if (!(await git(root, ['rev-parse', '--verify', `${base}^{commit}`]))?.trim()) throw new HttpError(400, 'base must be an existing commit', { code: 'invalid_base' });
   }
+  if (head !== undefined) {
+    if (!root || (await git(root, ['rev-parse', '--is-inside-work-tree']))?.trim() !== 'true') throw new HttpError(400, 'workspace root is not a git repository', { code: 'invalid_head' });
+    const resolved = head.startsWith('-') ? null : (await git(root, ['rev-parse', '--verify', `${head}^{commit}`]))?.trim();
+    if (!resolved) throw new HttpError(400, 'head must be an existing commit', { code: 'invalid_head' });
+    if (resolved !== await headSha(root)) throw new HttpError(400, 'head must be the checked-out commit', { code: 'head_not_checked_out' });
+  }
   const stored = !!state?.baseline;
   const notes = stored ? [] : ['# no baseline: finish_project will block'];
   let refreshed = true;
   try { await refresh(ctx, project); } catch (e) { refreshed = false; notes.push(`# index not refreshed: ${clip(e.message ?? e)}`); }
+  const index_sha = meta(ctx, project).index_sha ?? null;
 
   const gate = await runCompletionGate(ctx, project, base ?? state?.baseline ?? 'HEAD', root, root ? await utilDirExists(root) : false);
   const mergeBase = gate.snapshot?.base ?? null;
+  const head_sha = gate.snapshot?.head ?? (root ? await headSha(root) : null);
+  const index_matches_head = !!(index_sha && head_sha && index_sha === head_sha);
+  const readyIndex = refreshed && index_matches_head;
+  const porcelain = root ? await git(root, ['status', '--porcelain']) : null;
+  const working_tree_dirty = porcelain === null ? null : porcelain.trim() !== '';
 
   // Changed files: the snapshot (no deletions) plus deleted files from the diff against the merge base.
   const changed = new Map((gate.snapshot?.files ?? []).map((f) => [f.path, f.status]));
@@ -56,7 +71,7 @@ export async function checkChanges(ctx, { project, base, max_findings = 20 }, re
   }
 
   const items = [];
-  const add = (severity, rule, where, message) => items.push({ severity, rule, where, message: clip(message) });
+  const add = (severity, rule, where, message, extra = {}) => items.push({ severity, rule, where, message: clip(message), ...extra });
   for (const f of gate.findings ?? []) add(f.severity, f.rule, `${f.path}:${f.line}`, f.message);
   for (const reason of gate.reasons ?? []) {
     if (reason.code === 'scan_findings') continue;
@@ -105,28 +120,44 @@ export async function checkChanges(ctx, { project, base, max_findings = 20 }, re
     }
     if (hit) add('WARNING', 'removed_symbol', `${hit.file}:${hit.line}`, `${name} no longer defined`);
   }
+  // Callers: one per site (file:line:symbol); the most trusted edge at a site wins.
+  const sites = new Map();
   for (const { qn, name, file } of changedSymbols) {
     const rows = await ctx.db.run(`MATCH (n:${ROOT_LABEL} {${scope}, qualified_name:$qn})<-[e:CALLS|CALL_REFERENCE|USAGE]-(c:${ROOT_LABEL} {${scope}})
-      RETURN c.file_path AS file_path, c.start_line AS start_line, e.line AS line, e.lines AS lines`, { u, r: project, qn });
-    const done = new Set();
+      RETURN c.file_path AS file_path, c.start_line AS start_line, type(e) AS type, e.line AS line, e.lines AS lines,
+             e.provenance AS provenance, e.inferred AS inferred, e.ambiguous AS ambiguous`, { u, r: project, qn });
     for (const row of rows) {
       if (changed.has(rel(row.file_path ?? ''))) continue;
       const lines = [...(row.lines ?? []), row.line].filter((x) => x > 0);
       const line = lines.length ? Math.min(...lines) : (row.start_line ?? 1);
-      if (done.has(`${row.file_path}:${line}`)) continue;
-      done.add(`${row.file_path}:${line}`);
-      add('INFO', 'caller', `${row.file_path}:${line}`, `uses ${name} (changed in ${file})`);
+      const call_trust = callTrustOf(row.type, readyIndex);
+      const key = `${row.file_path}:${line}:${qn}`;
+      if (sites.has(key) && TRUST_RANK[sites.get(key).call_trust] >= TRUST_RANK[call_trust]) continue;
+      const provenance = provenanceOf({ type: row.type, inferred: row.inferred, ambiguous: row.ambiguous, provenance: row.provenance });
+      sites.set(key, { where: `${row.file_path}:${line}`, message: `uses ${name} (changed in ${file})`, call_trust, provenance });
     }
   }
+  for (const site of sites.values()) add('INFO', 'caller', site.where, site.message, { call_trust: site.call_trust, provenance: site.provenance });
 
   items.sort((a, b) => (RANK[a.severity] ?? 3) - (RANK[b.severity] ?? 3)
     || (a.where ?? '').localeCompare(b.where ?? '') || (a.rule < b.rule ? -1 : a.rule > b.rule ? 1 : 0));
   const blocking = items.filter((i) => i.severity === 'ERROR').length;
   const semgrepDown = (gate.reasons ?? []).some((r) => r.code === 'scan_unavailable' || r.code === 'scan_incomplete');
   if (semgrepDown) notes.push('# semgrep unavailable or incomplete: rule findings may be missing');
-  const clean = stored && refreshed && !!gate.snapshot && items.length === 0 && (gate.reasons ?? []).length === 0 && skipped.length === 0;
+  if (working_tree_dirty) notes.push('# working tree has uncommitted changes; symbols compared from disk');
+  if (!index_matches_head) notes.unshift(`# caller data from index @${index_sha ? short(index_sha) : 'none'}, head @${head_sha ? short(head_sha) : 'none'}`);
+
+  const fileCounts = { A: 0, M: 0, D: 0, other: 0 };
+  for (const status of changed.values()) fileCounts[FILE_KIND[status] ?? 'other']++;
+  const callers = [...sites.values()];
+  const trusted = callers.filter((c) => c.call_trust === 'trusted').length;
+  const summary = {
+    files: fileCounts, symbols_changed: changedSymbols.length, symbols_removed: new Set(removed.map(({ name, file }) => `${file}\0${name}`)).size,
+    callers: callers.length, callers_by_trust: { trusted, untrusted: callers.length - trusted }, callers_complete: readyIndex,
+  };
+  const clean = stored && refreshed && !!gate.snapshot && items.length === 0 && (gate.reasons ?? []).length === 0 && skipped.length === 0 && index_matches_head;
   return {
-    base: mergeBase ? short(mergeBase) : null, files: gate.snapshot ? changed.size : null, blocking, clean,
-    notes, items, max_findings,
+    base: mergeBase ? short(mergeBase) : null, base_sha: mergeBase, head_sha, index_sha, index_matches_head, working_tree_dirty,
+    files: gate.snapshot ? changed.size : null, blocking, clean, notes, items, max_findings, summary,
   };
 }

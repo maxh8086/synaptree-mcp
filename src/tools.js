@@ -743,8 +743,8 @@ export function buildTools() {
   add('locate', 'Use first: find a symbol, its code and its direct callers in one lookup.',
     { project, symbol: z.string().min(1), include_tests: z.boolean().default(false) }, locate, C.renderLocate);
 
-  add('check_changes', 'Use after editing. Findings for the changes since a base (default: stored baseline, else HEAD): completion gate reasons and findings, removed symbols still referenced, and callers of changed symbols. Read-only.',
-    { project, base: z.string().min(1).optional(), max_findings: z.number().int().min(1).max(100).default(20) }, checkChanges, C.renderChangeCheck);
+  add('check_changes', 'Use after editing. Findings for the changes since a base (default: stored baseline, else HEAD): completion gate reasons and findings, removed symbols still referenced, and callers of changed symbols with their trust. For a PR report, pass base and head (must be the checked-out commit). The reply names the compared SHAs, index freshness and a summary. Read-only.',
+    { project, base: z.string().min(1).optional(), head: z.string().min(1).optional(), max_findings: z.number().int().min(1).max(100).default(20) }, checkChanges, C.renderChangeCheck);
 
   add('search_code', 'Regex/literal search over the indexed repository files on disk (read-only).',
     { project, pattern: z.string().min(1), limit: z.number().int().min(1).max(200).optional() },
