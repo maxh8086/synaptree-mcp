@@ -214,6 +214,8 @@ export function renderOverlapCheck(o) {
     if (p.shared_symbols_truncated) lines.push('symbols both changed: more not listed (cap 100 per pair)');
     for (const e of p.symbols_not_compared ?? []) lines.push(`symbols not compared: ${e.file} (${e.reason})`);
     if (p.order_hint) lines.push(`order: ${p.order_hint.first} before ${p.order_hint.then} (${p.order_hint.reason})`);
+    else if (p.order_hint_status === 'cycle') lines.push('order: cycle, no hint (imports go both ways)');
+    else if (p.order_hint_status === 'incomplete') lines.push('order: incomplete, no hint (a changed file was not read or parsed, or the deadline passed)');
   }
   lines.push(...(o.notes ?? []));
   for (const i of o.items) lines.push([i.severity, i.rule, i.where, i.message].filter(Boolean).join(' '));

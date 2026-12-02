@@ -429,3 +429,271 @@ test('the tool description and the scope name symbol evidence', () => {
   assert.match(tool.description, /symbol/);
   assert.match(tool.description, /never/i);
 });
+
+// ---- TSX: added methods, decorators and leading comments ----------------------------------------
+
+const TSX_CART = 'export class Cart {\n  add(item: string) {\n    return item;\n  }\n}\n';
+
+test('TSX: two methods added by different sides are not a symbol finding; the same name added twice is', async (t) => {
+  const { root, branch } = await repo(t, { 'src/cart.tsx': TSX_CART });
+  await branch('tsx-a', 'main', { 'src/cart.tsx': replaceOnce(TSX_CART, '  }\n}\n', '  }\n\n  clear() {\n    return 0;\n  }\n}\n') });
+  await branch('tsx-b', 'main', { 'src/cart.tsx': replaceOnce(TSX_CART, '  }\n}\n', '  }\n\n  count(): number {\n    return 1;\n  }\n}\n') });
+  await branch('tsx-c', 'main', { 'src/cart.tsx': replaceOnce(TSX_CART, '  }\n}\n', '  }\n\n  clear() {\n    return 2;\n  }\n}\n') });
+  const apart = await checkOverlap(ctxFor(root), { project: 'p', refs: ['tsx-a', 'tsx-b'] });
+  assert.deepEqual(apart.pairs[0].shared_symbols, []);
+  assert.deepEqual(apart.pairs[0].symbols_not_compared, []);
+  const same = await checkOverlap(ctxFor(root), { project: 'p', refs: ['tsx-a', 'tsx-c'] });
+  assert.deepEqual(same.pairs[0].shared_symbols, [sym('src/cart.tsx', 'Cart.clear', 'added', 'added')]);
+  assert.deepEqual(same.pairs[0].symbols_not_compared, []);
+});
+
+test('TSX: a decorator and a leading comment belong to the method below them', async (t) => {
+  const store = '@sealed\nexport class Store {\n  // loads the store\n  @log\n  load(id: string) {\n    return id;\n  }\n}\n';
+  const { root, branch } = await repo(t, { 'src/store.tsx': store });
+  await branch('dec-a', 'main', { 'src/store.tsx': replaceOnce(store, 'return id;', 'return id.trim();') });
+  await branch('dec-b', 'main', { 'src/store.tsx': replaceOnce(store, '// loads the store', '// loads one store by id') });
+  const out = await checkOverlap(ctxFor(root), { project: 'p', refs: ['dec-a', 'dec-b'] });
+  assert.deepEqual(out.pairs[0].shared_symbols, [sym('src/store.tsx', 'Store.load', 'modified', 'modified')]);
+  assert.deepEqual(out.pairs[0].symbols_not_compared, []);
+});
+
+// ---- import-based order hints (addendum 2026-12-02) ---------------------------------------------
+
+const IMP_API = 'export function fetchUser(id) {\n  return id;\n}\n';
+const IMP_API_LOAD = `${IMP_API}\nexport function loadUser(id) {\n  return fetchUser(id);\n}\n`;
+const IMP_PAGE = "import { loadUser } from '../lib/api.js';\n\nexport const page = loadUser;\n";
+const evidence = (file, symbol, imported_by) => ({ file, symbol, imported_by });
+
+test('an added export and a new import: the exporting ref goes first, in both ref orders', async (t) => {
+  const { root, branch } = await repo(t, { 'lib/api.js': IMP_API, 'docs.txt': 'doc\n' });
+  await branch('imp-a', 'main', { 'lib/api.js': IMP_API_LOAD });
+  await branch('imp-b', 'main', { 'src/page.js': IMP_PAGE });
+  const hint = { first: 'imp-a', then: 'imp-b', reason: 'imports_added_export', evidence: [evidence('lib/api.js', 'loadUser', 'src/page.js')] };
+  const forward = await checkOverlap(ctxFor(root), { project: 'p', refs: ['imp-a', 'imp-b'] });
+  assert.deepEqual(forward.pairs[0].order_hint, hint);
+  assert.equal(forward.pairs[0].order_hint_status, 'from_import');
+  assert.deepEqual(forward.pairs[0].imports_removed_symbols, []);
+  assert.equal(forward.pairs[0].level, 'none');
+  assert.equal(forward.pairs[0].risk, 'low');
+  const reverse = await checkOverlap(ctxFor(root), { project: 'p', refs: ['imp-b', 'imp-a'] });
+  assert.deepEqual(reverse.pairs[0].order_hint, hint);
+  assert.equal(reverse.pairs[0].order_hint_status, 'from_import');
+});
+
+test('a named re-export and a renamed re-export of the added export are imports', async (t) => {
+  const { root, branch } = await repo(t, { 'lib/api.js': IMP_API });
+  await branch('re-a', 'main', { 'lib/api.js': IMP_API_LOAD });
+  await branch('re-b', 'main', {
+    'src/index.js': "export { loadUser } from '../lib/api.js';\n",
+    'src/alias.js': "export { loadUser as load } from '../lib/api.js';\n",
+  });
+  const out = await checkOverlap(ctxFor(root), { project: 'p', refs: ['re-a', 're-b'] });
+  assert.equal(out.pairs[0].order_hint_status, 'from_import');
+  assert.deepEqual(out.pairs[0].order_hint.evidence, [
+    evidence('lib/api.js', 'loadUser', 'src/alias.js'),
+    evidence('lib/api.js', 'loadUser', 'src/index.js'),
+  ]);
+});
+
+test('an import the base version of the importing file already had gives no hint', async (t) => {
+  const { root, branch } = await repo(t, { 'lib/api.js': IMP_API, 'src/page.js': IMP_PAGE });
+  await branch('base-a', 'main', { 'lib/api.js': IMP_API_LOAD });
+  await branch('base-b', 'main', { 'src/page.js': `${IMP_PAGE}// edited\n` });
+  const out = await checkOverlap(ctxFor(root), { project: 'p', refs: ['base-a', 'base-b'] });
+  assert.equal(out.pairs[0].order_hint, null);
+  assert.equal(out.pairs[0].order_hint_status, 'no_evidence');
+});
+
+test('when the other ref defines the export in its own copy of the file, there is no hint', async (t) => {
+  const { root, branch } = await repo(t, { 'lib/api.js': IMP_API });
+  await branch('own-a', 'main', { 'lib/api.js': IMP_API_LOAD });
+  await branch('own-b', 'main', { 'lib/api.js': IMP_API_LOAD, 'src/page.js': IMP_PAGE });
+  const out = await checkOverlap(ctxFor(root), { project: 'p', refs: ['own-a', 'own-b'] });
+  assert.equal(out.pairs[0].order_hint, null);
+  assert.equal(out.pairs[0].order_hint_status, 'no_evidence');
+});
+
+test('a removed export that the other ref newly imports: warning and medium risk, no order hint', async (t) => {
+  const { root, branch } = await repo(t, { 'lib/api.js': IMP_API_LOAD });
+  await branch('gone-a', 'main', { 'lib/api.js': IMP_API });
+  await branch('gone-b', 'main', { 'src/page.js': IMP_PAGE });
+  const out = await checkOverlap(ctxFor(root), { project: 'p', refs: ['gone-a', 'gone-b'] });
+  const p = out.pairs[0];
+  assert.deepEqual(p.imports_removed_symbols, [{ file: 'lib/api.js', symbol: 'loadUser', imported_by: 'src/page.js', removed_by: 'gone-a' }]);
+  assert.equal(p.level, 'imports_removed_symbol');
+  assert.equal(p.risk, 'medium');
+  assert.equal(p.risk_reason, 'imports_removed_symbol');
+  assert.equal(p.order_hint, null);
+  assert.equal(p.order_hint_status, 'no_evidence');
+  const item = out.items.find((i) => i.rule === 'imports_removed_symbol');
+  assert.equal(item.severity, 'WARNING');
+  assert.equal(item.where, 'src/page.js');
+  assert.deepEqual(item.refs, ['gone-a', 'gone-b']);
+});
+
+test('each ref adds an export the other imports: cycle, no order hint', async (t) => {
+  const { root, branch } = await repo(t, { 'lib/api.js': IMP_API, 'src/page.js': 'export const page = 1;\n' });
+  await branch('cyc-a', 'main', {
+    'lib/api.js': IMP_API_LOAD,
+    'src/a-user.js': "import { ping } from '../lib/ping.js';\n\nexport const aUser = ping;\n",
+  });
+  await branch('cyc-b', 'main', {
+    'lib/ping.js': 'export function ping() {\n  return 1;\n}\n',
+    'src/b-page.js': IMP_PAGE,
+  });
+  const out = await checkOverlap(ctxFor(root), { project: 'p', refs: ['cyc-a', 'cyc-b'] });
+  assert.equal(out.pairs[0].order_hint, null);
+  assert.equal(out.pairs[0].order_hint_status, 'cycle');
+  assert.equal(out.pairs[0].risk, 'low');
+});
+
+test('a changed JavaScript or TypeScript file that does not parse makes the order incomplete, without changing risk', async (t) => {
+  const { root, branch } = await repo(t, { 'lib/api.js': IMP_API });
+  await branch('bad-a', 'main', { 'lib/api.js': IMP_API_LOAD });
+  await branch('bad-b', 'main', { 'src/page.js': IMP_PAGE, 'src/broken.js': 'export const = ;\n' });
+  const out = await checkOverlap(ctxFor(root), { project: 'p', refs: ['bad-a', 'bad-b'] });
+  assert.equal(out.pairs[0].order_hint, null);
+  assert.equal(out.pairs[0].order_hint_status, 'incomplete');
+  assert.equal(out.pairs[0].risk, 'low');
+});
+
+test('the deadline during the import pass makes the order incomplete', async (t) => {
+  const { root, branch } = await repo(t, { 'lib/api.js': IMP_API });
+  await branch('dl-a', 'main', { 'lib/api.js': IMP_API_LOAD });
+  await branch('dl-b', 'main', { 'src/page.js': IMP_PAGE });
+  const seen = { calls: [], tempDirs: [] };
+  const slowRead = async (args) => {
+    if (args[0] === 'cat-file' && args[1] === 'blob' && args[2].endsWith(':src/page.js')) await new Promise((r) => setTimeout(r, 2100));
+    return null;
+  };
+  const out = await checkOverlap(ctxFor(root), { project: 'p', refs: ['dl-a', 'dl-b'] },
+    { gitRaw: recordingGit(seen, slowRead), deadlineMs: 2000 });
+  assert.equal(out.pairs[0].order_hint, null);
+  assert.equal(out.pairs[0].order_hint_status, 'incomplete');
+});
+
+test('export *, default, namespace, bare specifier, require and dynamic import give no evidence', async (t) => {
+  const STAR = "export * from './core.js';\n\nexport function fetchUser(id) {\n  return id;\n}\n";
+  const { root, branch } = await repo(t, { 'lib/api.js': STAR, 'lib/core.js': 'export const CORE = 1;\n', 'lib/def.js': 'export const D = 1;\n' });
+  await branch('star-a', 'main', {
+    'lib/api.js': `${STAR}\nexport function loadUser(id) {\n  return fetchUser(id);\n}\n`,
+    'lib/def.js': 'export const D = 1;\n\nexport default function () {\n  return D;\n}\n',
+  });
+  await branch('star-b', 'main', {
+    'src/named.js': IMP_PAGE,
+    'src/default.js': "import api from '../lib/def.js';\n\nexport const d = api;\n",
+    'src/ns.js': "import * as api from '../lib/api.js';\n\nexport const n = api;\n",
+    'src/bare.js': "import { loadUser } from 'lib-api';\n\nexport const b = loadUser;\n",
+    'src/req.js': "const { loadUser } = require('../lib/api.js');\n\nmodule.exports = loadUser;\n",
+    'src/dyn.js': "export async function load() {\n  return import('../lib/api.js');\n}\n",
+  });
+  const out = await checkOverlap(ctxFor(root), { project: 'p', refs: ['star-a', 'star-b'] });
+  assert.equal(out.pairs[0].order_hint, null);
+  assert.equal(out.pairs[0].order_hint_status, 'no_evidence');
+  assert.deepEqual(out.pairs[0].imports_removed_symbols, []);
+});
+
+test('a .js specifier resolves to a .ts file when resolveSpec does so', async (t) => {
+  const { root, branch } = await repo(t, { 'lib/api.ts': IMP_API });
+  await branch('ts-a', 'main', { 'lib/api.ts': IMP_API_LOAD });
+  await branch('ts-b', 'main', { 'src/page.ts': IMP_PAGE });
+  const out = await checkOverlap(ctxFor(root), { project: 'p', refs: ['ts-a', 'ts-b'] });
+  assert.equal(out.pairs[0].order_hint_status, 'from_import');
+  assert.deepEqual(out.pairs[0].order_hint.evidence, [evidence('lib/api.ts', 'loadUser', 'src/page.ts')]);
+});
+
+test('a stacked pair keeps its stacking hint and gets no import analysis', async (t) => {
+  const { root, branch } = await repo(t, { 'lib/api.js': IMP_API });
+  await branch('imp-stack-a', 'main', { 'lib/api.js': IMP_API_LOAD });
+  await branch('imp-stack-b', 'imp-stack-a', { 'src/page.js': IMP_PAGE });
+  const out = await checkOverlap(ctxFor(root), { project: 'p', refs: ['imp-stack-a', 'imp-stack-b'] });
+  assert.deepEqual(out.pairs[0].order_hint, { first: 'imp-stack-a', then: 'imp-stack-b', reason: 'stacked' });
+  assert.equal(out.pairs[0].order_hint_status, 'from_stacking');
+  assert.equal(out.pairs[0].imports_removed_symbols, null);
+});
+
+test('the compact render shows the import hint and the removed-import warning', async (t) => {
+  const { root, branch } = await repo(t, { 'lib/api.js': IMP_API });
+  await branch('ren-a', 'main', { 'lib/api.js': IMP_API_LOAD });
+  await branch('ren-b', 'main', { 'src/page.js': IMP_PAGE });
+  const hinted = C.renderOverlapCheck(await checkOverlap(ctxFor(root), { project: 'p', refs: ['ren-a', 'ren-b'] }));
+  assert.match(hinted, /^order: ren-a before ren-b \(imports_added_export\)$/m);
+  const removed = await repo(t, { 'lib/api.js': IMP_API_LOAD });
+  await removed.branch('ren-c', 'main', { 'lib/api.js': IMP_API });
+  await removed.branch('ren-d', 'main', { 'src/page.js': IMP_PAGE });
+  const text = C.renderOverlapCheck(await checkOverlap(ctxFor(removed.root), { project: 'p', refs: ['ren-c', 'ren-d'] }));
+  assert.match(text, /^WARNING imports_removed_symbol src\/page\.js /m);
+  assert.match(text, /PAIR ren-c ren-d risk medium level imports_removed_symbol/);
+});
+
+test('a cycle renders as a cycle line with no order', async (t) => {
+  const { root, branch } = await repo(t, { 'lib/api.js': IMP_API, 'src/page.js': 'export const page = 1;\n' });
+  await branch('rc-a', 'main', { 'lib/api.js': IMP_API_LOAD, 'src/a-user.js': "import { ping } from '../lib/ping.js';\n\nexport const aUser = ping;\n" });
+  await branch('rc-b', 'main', { 'lib/ping.js': 'export function ping() {\n  return 1;\n}\n', 'src/b-page.js': IMP_PAGE });
+  const text = C.renderOverlapCheck(await checkOverlap(ctxFor(root), { project: 'p', refs: ['rc-a', 'rc-b'] }));
+  assert.match(text, /^order: cycle, no hint \(imports go both ways\)$/m);
+});
+
+test('the import pass never writes: status, count-objects, refs and index are unchanged', async (t) => {
+  const { root, branch } = await repo(t, { 'lib/api.js': IMP_API });
+  await branch('iw-a', 'main', { 'lib/api.js': IMP_API_LOAD });
+  await branch('iw-b', 'main', { 'src/page.js': IMP_PAGE });
+  const before = await snapshot(root);
+  const seen = { calls: [], tempDirs: [] };
+  const out = await checkOverlap(ctxFor(root), { project: 'p', refs: ['iw-a', 'iw-b'] }, { gitRaw: recordingGit(seen) });
+  assert.equal(out.pairs[0].order_hint_status, 'from_import');
+  assert.deepEqual(await snapshot(root), before);
+  assert.ok(seen.calls.some((args) => args[0] === 'ls-tree'));
+});
+
+test('the tool description names import evidence and still says it never reports safe', () => {
+  const tool = TOOLS.find((x) => x.name === 'check_overlap');
+  assert.match(tool.description, /import/);
+  assert.match(tool.description, /never/i);
+});
+
+// ---- removed module: the specifier resolves against the merge base (follow-up) ------------------
+
+const commitWithout = async (root, name, from, file, adds = {}) => {
+  await git(root, ['checkout', '-q', '-B', name, from]);
+  await fs.rm(path.join(root, file));
+  await writeFiles(root, adds);
+  await git(root, ['add', '-A']);
+  await git(root, ['commit', '-qm', name]);
+};
+
+test('a removed module that a new import uses: warning in both ref orders, medium risk', async (t) => {
+  const { root, branch } = await repo(t, { 'lib/api.js': IMP_API_LOAD, 'docs.txt': 'doc\n' });
+  await commitWithout(root, 'mod-del', 'main', 'lib/api.js');
+  await branch('mod-use', 'main', { 'src/page.js': IMP_PAGE });
+  for (const refs of [['mod-del', 'mod-use'], ['mod-use', 'mod-del']]) {
+    const out = await checkOverlap(ctxFor(root), { project: 'p', refs });
+    const p = out.pairs[0];
+    assert.deepEqual(p.imports_removed_symbols, [{ file: 'lib/api.js', symbol: 'loadUser', imported_by: 'src/page.js', removed_by: 'mod-del' }]);
+    assert.equal(p.level, 'imports_removed_symbol');
+    assert.equal(p.risk, 'medium');
+    assert.equal(p.risk_reason, 'imports_removed_symbol');
+    assert.equal(p.order_hint, null);
+    assert.equal(p.order_hint_status, 'no_evidence');
+  }
+});
+
+test('a removed module whose specifier resolves to another file in the removing ref: no removal warning, both orders', async (t) => {
+  const { root, branch } = await repo(t, { 'lib/api.js': IMP_API_LOAD });
+  await commitWithout(root, 'swap-del', 'main', 'lib/api.js', { 'lib/api.ts': IMP_API_LOAD });
+  await branch('swap-use', 'main', { 'src/page.js': IMP_PAGE });
+  for (const refs of [['swap-del', 'swap-use'], ['swap-use', 'swap-del']]) {
+    const out = await checkOverlap(ctxFor(root), { project: 'p', refs });
+    assert.deepEqual(out.pairs[0].imports_removed_symbols, []);
+    assert.equal(out.items.some((i) => i.rule === 'imports_removed_symbol'), false);
+  }
+});
+
+test('a removed module that the importing ref supplies itself: no removal warning', async (t) => {
+  const { root, branch } = await repo(t, { 'lib/api.js': IMP_API_LOAD });
+  await commitWithout(root, 'own-del', 'main', 'lib/api.js');
+  await branch('own-use', 'main', { 'lib/api.js': `${IMP_API_LOAD}// replaced\n`, 'src/page.js': IMP_PAGE });
+  const out = await checkOverlap(ctxFor(root), { project: 'p', refs: ['own-del', 'own-use'] });
+  assert.deepEqual(out.pairs[0].imports_removed_symbols, []);
+  assert.equal(out.items.some((i) => i.rule === 'imports_removed_symbol'), false);
+});
