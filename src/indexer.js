@@ -105,17 +105,24 @@ const SHELL_LITE = { lite: [
   { re: /^[ 	]*(?:function[ 	]+)?([A-Za-z_][w.-]*)[ 	]*(?:([ 	]*))?[ 	]*{/m, nameGroup: 1, kind: 'Function', end: "block" },
 ] };
 
-export async function extractSource(filePath, source, grammarsDir) {
+// observe (optional) records what the extraction had to recover from: recovered (the parse tree has errors),
+// fallback (Bash pattern extraction after a grammar failure) or invalid (JSON absorbed by the resource extractor).
+// The returned extraction is the same with or without it.
+export async function extractSource(filePath, source, grammarsDir, observe = null) {
   const cfg = langForFile(filePath);
   if (!cfg) return null;
   if (cfg.id === 'markdown') return extractMarkdown(source);
   if (cfg.lite) return extractLite(source, cfg);
-  if (cfg.resource) return extractResource(source, cfg);
+  if (cfg.resource) return extractResource(source, cfg, observe);
   let tree;
   try { tree = await parseSource(cfg, source, grammarsDir); } catch (err) {
     // The bundled bash WASM grammar can crash on some scripts; fall back to pattern extraction so the file still indexes.
-    if (cfg.id === 'bash') return extractLite(source, SHELL_LITE);
+    if (cfg.id === 'bash') { if (observe) observe.fallback = true; return extractLite(source, SHELL_LITE); }
     throw err;
+  }
+  if (tree && observe) {
+    const root = tree.rootNode;
+    if (typeof root?.hasError === 'function' ? root.hasError() : root?.hasError) observe.recovered = true;
   }
   return tree ? extractTree(tree, source, cfg) : null;
 }

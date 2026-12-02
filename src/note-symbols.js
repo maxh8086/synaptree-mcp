@@ -26,9 +26,14 @@ function collisionLink(link, collisions) {
   return collisions.some((identity) => {
     if (normalizeSymbolPath(identity.file_path) !== path) return false;
     const segments=Array.isArray(identity.name_path) ? identity.name_path : [];
-    if (!segments.length) return identity.qualified_name === link.qualified_name;
+    if (!segments.length) {
+      if (typeof identity.qualified_name !== 'string') return false;
+      const escaped=identity.qualified_name.split('.').map((part)=>part.replace(/[.*+?^${}()|[\]\\]/g,'\\$&'));
+      const pattern=escaped.map((part,i)=>`${part}(?:~\\d+)?${i<escaped.length-1?'\\.':'(?:\\.|$)'}`).join('');
+      return new RegExp(`^${pattern}`).test(String(link.qualified_name ?? ''));
+    }
     const target=String(link.qualified_name ?? '').split('.');
-    return target.length===segments.length && segments.every((part,i) => {
+    return target.length>=segments.length && segments.every((part,i) => {
       const literal=String(part).replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
       return new RegExp(`^${literal}(?:~\\d+)?$`).test(target[i]);
     });

@@ -386,14 +386,15 @@ export function extractMarkdown(source) {
 }
 
 // Config/schema files: one Resource per top-level key.
-export function extractResource(source, cfg) {
+// observe (optional) records an invalid JSON document; the returned extraction is unchanged.
+export function extractResource(source, cfg, observe = null) {
   const out = { symbols: [], imports: [], refs: [], routes: [] };
   let keys = [];
   if (cfg.resource === 'json') {
     try {
       const j = JSON.parse(source);
       if (j && typeof j === 'object' && !Array.isArray(j)) keys = Object.keys(j).map((k) => ({ k, line: 1 }));
-    } catch { /* invalid JSON: file node only */ }
+    } catch { if (observe) observe.invalid = true; /* invalid JSON: file node only */ }
   } else {
     const re = /^([A-Za-z_][\w.-]*)\s*[:=]/gm;
     let m;

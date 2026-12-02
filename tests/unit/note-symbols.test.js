@@ -184,3 +184,16 @@ test('linked note scan reports malformed rows, query failures and UTF-16 ID boun
     {candidates:[candidate],collisionIdentities:[]});
   assert.equal(failed.status,'unavailable'); assert.deepEqual(failed.reasons,['note_read_failed']);
 });
+
+test('collision identities cover descendants and unobserved line suffixes', async () => {
+  const links = [
+    { type:'symbol', file_path:'src/a.js', qualified_name:'p.src.a.Parent~999.child' },
+    { type:'symbol', file_path:'src/a.js', qualified_name:'p.src.a.Parent.child.grandchild' },
+    { type:'symbol', file_path:'src/a.js', qualified_name:'p.src.a.Other' },
+  ];
+  const result=await scanLinkedAuthoredNotes({run:async()=>[{note_id:'n',title:'t',links_json:JSON.stringify(links)}]},
+    {user_id:'u',repo_name:'p'},{candidates:links.map((x)=>({file_path:x.file_path,qualified_name:x.qualified_name,change:'changed'})),
+      collisionIdentities:[{file_path:'src/a.js',name_path:['p','src','a','Parent']} ]});
+  assert.deepEqual(result.reasons,['files_not_compared']);
+  assert.deepEqual(result.items[0].matches.map((x)=>x.qualified_name),['p.src.a.Other']);
+});
