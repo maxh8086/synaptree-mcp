@@ -1,4 +1,4 @@
-import { decodeNoteCursor, encodeNoteCursor } from './note-projection.js';
+import { compactSymbolCursorScope, decodeNoteCursor, encodeNoteCursor } from './note-projection.js';
 
 const PAGE_MAX = 50;
 const VISUAL_MAX = 120;
@@ -24,7 +24,7 @@ function pageRows(rows, { limit, cursor, scope, project, generation }) {
   return { items, next_cursor: hasMore ? encodeNoteCursor({ v: 1, kind: 'note_graph', ...filters, offset: offset + items.length }) : null, total: rows.length };
 }
 
-export function noteGraphResult(projection, { project, action = 'overview', group = '', query = '', id = '', cursor = '', limit = 24, origin = 'all', include_archived = false, outgoing_cursor = '', backlinks_cursor = '' } = {}) {
+export function noteGraphResult(projection, { project, action = 'overview', group = '', query = '', id = '', cursor = '', limit = 24, origin = 'all', include_archived = false, outgoing_cursor = '', backlinks_cursor = '', code_generation = null } = {}) {
   const pageLimit = Math.max(1, Math.min(PAGE_MAX, Number(limit) || 24));
   const notes = projection.notes.filter((n) => origin === 'all' || n.origin === origin).filter((n) => include_archived || !n.archived);
   const groupsMap = new Map();
@@ -75,7 +75,9 @@ export function noteGraphResult(projection, { project, action = 'overview', grou
     const outgoing = projection.outgoing.get(note.id) ?? [];
     const backlinks = projection.backlinks.get(note.id) ?? [];
     const relationPage = (items, direction) => {
-      const scope = { v: 1, kind: 'note_graph_relation', project, id: note.id, direction, generation: projection.generation };
+      const fullScope = { v: 1, kind: 'note_graph_relation', project, id: note.id, direction, generation: projection.generation,
+        ...(direction === 'outgoing' && items.some((edge)=>edge.form==='symbol') ? { code_generation:code_generation ?? 'unavailable' } : {}) };
+      const scope=direction==='outgoing' && items.some((edge)=>edge.form==='symbol') ? compactSymbolCursorScope(fullScope) : fullScope;
       const decoded = decodeNoteCursor(direction === 'outgoing' ? outgoing_cursor : backlinks_cursor, scope);
       const offset = decoded?.offset ?? 0;
       const pageItems = items.slice(offset, offset + pageLimit);

@@ -454,7 +454,7 @@ export default function App() {
     history.replaceState(null,'',`${location.pathname}?${q.toString()}`);
   };
   const openLinkedCodeTrace=(symbol)=>{
-    if(!symbol?.qualified_name)return;
+    if(!symbol?.qualified_name||symbol.canonical_id!==`symbol:${symbol.file_path}::${symbol.qualified_name}`)return;
     setRootId(symbol.qualified_name);clearSel();setTab('Trace');setWorkspaceMode('trace','current');
   };
   const pick = (id) => { setRootId(id); clearSel(); setSearch(''); setTab('Trace'); };

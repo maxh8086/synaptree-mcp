@@ -254,18 +254,26 @@ export function decodeNoteCursor(cursor, expected) {
   return value;
 }
 
-export function resolveNotePage(projection, id, { project = '', limit = 50, outgoing_cursor = '', backlinks_cursor = '' } = {}) {
+export function compactSymbolCursorScope(scope) {
+  const token=createHash('sha256').update(JSON.stringify(scope)).digest('hex');
+  return { v:scope.v, kind:scope.kind, token };
+}
+
+export function resolveNotePage(projection, id, { project = '', limit = 50, outgoing_cursor = '', backlinks_cursor = '', code_generation = null } = {}) {
   const pageLimit = Math.max(1, Math.min(50, Number(limit) || 20));
   const note = projection.byId.get(id);
   if (!note) return null;
+  const outgoing = projection.outgoing.get(id) ?? [];
   const page = (items, cursor, direction) => {
-    const scope = { v:1, kind:'relationship', project, id:note.id, direction, generation:projection.generation };
+    const fullScope = { v:1, kind:'relationship', project, id:note.id, direction, generation:projection.generation,
+      ...(direction === 'outgoing' && items.some((link)=>link.form==='symbol') ? { code_generation:code_generation ?? 'unavailable' } : {}) };
+    const scope=direction==='outgoing' && items.some((link)=>link.form==='symbol') ? compactSymbolCursorScope(fullScope) : fullScope;
     const start = Math.min(decodeNoteCursor(cursor,scope)?.offset ?? 0,items.length);
     const values = items.slice(start,start+pageLimit);
     const more = start+pageLimit < items.length;
     return { items:values, next_cursor:more ? encodeNoteCursor({...scope,offset:start+values.length}) : null, total:items.length };
   };
-  return { note, outgoing:page(projection.outgoing.get(id) ?? [], outgoing_cursor,'outgoing'), backlinks:page(projection.backlinks.get(id) ?? [], backlinks_cursor,'backlinks'),
+  return { note, outgoing:page(outgoing, outgoing_cursor,'outgoing'), backlinks:page(projection.backlinks.get(id) ?? [], backlinks_cursor,'backlinks'),
     freshness:projection.links_truncated || projection.incomplete_sources?.length ? 'pending' : 'current',
     relationships_truncated:projection.links_truncated || !!projection.incomplete_sources?.length };
 }

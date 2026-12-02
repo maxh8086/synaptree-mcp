@@ -31,6 +31,7 @@ import { getAuthoredNote, getAuthoredNoteSequence, importNotes, listAuthoredNote
 import { getEligibleLegacyNote, listEligibleLegacyNotes, legacyNoteExcerpt } from './note-legacy.js';
 import { buildNoteProjection, decodeNoteCursor, encodeNoteCursor, listRepositoryNotes, resolveNotePage } from './note-projection.js';
 import { noteGraphResult } from './note-graph.js';
+import { enrichSymbolLinks, lookupNoteSymbols } from './note-symbols.js';
 import { callTrustOf } from './edge-evidence.js';
 
 const ASK_FLOW_EDGES = ['CALLS', 'CALL_REFERENCE', 'USAGE', 'IMPLEMENTS', 'INHERITS', 'USES_TYPE', 'IMPORTS'];
@@ -475,6 +476,52 @@ export function buildTools() {
     projection.incomplete_sources=[...new Set(incomplete_sources)];
     return projection;
   };
+  const withNoteSymbols = async (ctx, projectName, hasSymbols, build) => {
+    if (!hasSymbols) return build(null);
+    const t=tenant(ctx,projectName); const m=meta(ctx,projectName);
+    const markPending=(result,reason)=>{
+      result.freshness='pending';
+      result.incomplete_sources=[...new Set([...(result.incomplete_sources ?? []),reason])];
+      if (result.source_status) result.source_status=result.source_status==='unavailable'?'unavailable':'incomplete';
+      if ('capped' in result) result.capped=true;
+      return result;
+    };
+    let fresh=false;
+    let head=null;
+    try {
+      head=m.root ? await headSha(m.root) : null;
+      fresh=!!(m.root && m.last_sync && m.index_sha && head && m.index_sha===head && !staleInfo(m).stale);
+    } catch { fresh=false; }
+    const freshnessGeneration=sha256(JSON.stringify([fresh,m.index_sha ?? null,head ?? null]));
+    const stateGeneration=(state)=>sha256(JSON.stringify([state.readiness,state.policy,state.revision,freshnessGeneration]));
+    try {
+      return await ctx.db.withReadyIndex(t,async()=>{
+        const state=await ctx.db.indexReadState(t);
+        const generation=stateGeneration(state);
+        const result=build(generation);
+        const links=(result.outgoing?.items ?? []).filter((link)=>link.form==='symbol');
+        const replaceSymbols=(found,resolvable)=>{
+          let offset=0;
+          result.outgoing.items=result.outgoing.items.map((link)=>link.form==='symbol' ? enrichSymbolLinks([links[offset++]],found,resolvable)[0] : link);
+        };
+        if (state.readiness!=='ready' || !fresh) {
+          replaceSymbols(new Map(),false);
+          return markPending(result,state.readiness!=='ready'?`code_index_${state.readiness}`:'code_index_stale_or_unavailable');
+        }
+        const found=await lookupNoteSymbols(ctx.db,t,links);
+        replaceSymbols(found,true);
+        return result;
+      });
+    } catch (error) {
+      if (error?.code==='cursor_expired' || error?.code==='invalid_note_cursor') throw error;
+      const result=build(sha256(JSON.stringify(['unavailable','unavailable','unavailable',freshnessGeneration])));
+      if (result.outgoing?.items) {
+        const pending=enrichSymbolLinks(result.outgoing.items.filter((link)=>link.form==='symbol'),new Map(),false);let offset=0;
+        result.outgoing.items=result.outgoing.items.map((link)=>link.form==='symbol'?pending[offset++]:link);
+      }
+      return markPending(result,'code_index_unavailable');
+    }
+  };
   add('note_graph', 'Browse and search the complete eligible note graph for one project with generation-bound pages.', {
     project, action:z.enum(['overview','notes','search','detail']).optional(), group:z.string().max(500).optional(),
     query:z.string().max(1000).optional(), id:z.string().max(500).optional(), origin:z.enum(['all','repo','authored','legacy']).optional(),
@@ -486,33 +533,9 @@ export function buildTools() {
     const after=await getAuthoredNoteSequence(ctx.db,tenant(ctx,a.project));
     if (before!==after) projection.incomplete_sources=[...new Set([...(projection.incomplete_sources ?? []),'authored_notes_changed_during_read'])];
     projection.generation=sha256(JSON.stringify([projection.generation,before,after]));
-    const result=noteGraphResult(projection,{...a,project:a.project,action:a.action ?? 'overview',origin:a.origin ?? 'all'});
-    const symbols=result.action==='detail' ? result.outgoing.items.filter((link)=>link.form==='symbol') : [];
-    if (symbols.length && typeof ctx.db.withReadyIndex==='function' && typeof ctx.db.indexReadState==='function') {
-      try {
-        const refs=symbols.map((link)=>({qualified_name:link.qualified_name,file_path:link.file_path}));
-        const checked=await ctx.db.withReadyIndex(tenant(ctx,a.project),async()=>{
-          const state=await ctx.db.indexReadState(tenant(ctx,a.project));
-          if (state.readiness!=='ready') return {ready:false,rows:[]};
-          const rows=await ctx.db.run(`UNWIND $refs AS ref
-            MATCH (n:${ROOT_LABEL} {user_id:$u, repo_name:$p, qualified_name:ref.qualified_name, file_path:ref.file_path})
-            WHERE NOT n:File AND NOT n:Folder AND NOT n:Project
-            RETURN DISTINCT n.qualified_name AS qualified_name, n.file_path AS file_path, labels(n) AS labels`,
-          {u:ctx.tenant.user_id,p:a.project,refs});
-          return {ready:true,rows};
-        });
-        if (checked?.ready) {
-          const rows=new Map(checked.rows.map((row)=>[`${row.get?.('qualified_name')??row.qualified_name}\0${row.get?.('file_path')??row.file_path}`,row]));
-          for (const link of symbols) {
-            const row=rows.get(`${link.qualified_name}\0${link.file_path}`);
-            if (!row) { link.status='unresolved'; continue; }
-            link.status='resolved';link.target_id=`symbol:${link.file_path}::${link.qualified_name}`;
-            link.symbol={qualified_name:link.qualified_name,file_path:link.file_path,labels:row.get?.('labels')??row.labels??[]};
-          }
-        }
-      } catch { /* An unavailable or rebuilding code index leaves symbol intent pending. */ }
-    }
-    return result;
+    const selected=projection.byId.get(a.id);
+    const hasSymbols=(a.action ?? 'overview')==='detail' && (projection.outgoing.get(selected?.id) ?? []).some((link)=>link.form==='symbol');
+    return withNoteSymbols(ctx,a.project,hasSymbols,(code_generation)=>noteGraphResult(projection,{...a,project:a.project,action:a.action ?? 'overview',origin:a.origin ?? 'all',code_generation}));
   });
   add('search_notes', 'Search eligible project notes and authored notes by a bounded text match.', {
     project, query:z.string().max(1000).optional(), origin:z.enum(['all','repo','authored','legacy']).optional(), include_archived:z.boolean().optional(),
@@ -561,42 +584,19 @@ export function buildTools() {
         selected=projection.byId.get(durable.id);
       } catch (e) { if (e.status!==404) throw e; }
     }
-    const read=resolveNotePage(projection,selected?.id ?? a.id,{project:a.project,limit:a.relationship_limit ?? 20,
-      outgoing_cursor:a.outgoing_cursor ?? '',backlinks_cursor:a.backlinks_cursor ?? ''});
+    const noteId=selected?.id ?? a.id;
+    const hasSymbols=(projection.outgoing.get(noteId) ?? []).some((link)=>link.form==='symbol');
+    const read=await withNoteSymbols(ctx,a.project,hasSymbols,(code_generation)=>resolveNotePage(projection,noteId,{project:a.project,limit:a.relationship_limit ?? 20,
+      outgoing_cursor:a.outgoing_cursor ?? '',backlinks_cursor:a.backlinks_cursor ?? '',code_generation}));
     if (!read) throw new HttpError(404,'note not found',{code:'note_not_found'});
     const note=read.note;
     const outgoing={...read.outgoing,items:read.outgoing.items.map((x)=>({...x}))};
-    const symbols=outgoing.items.filter((x)=>x.form==='symbol');
-    if (symbols.length && typeof ctx.db.withReadyIndex==='function' && typeof ctx.db.indexReadState==='function') {
-      try {
-        const refs=symbols.map((x)=>({qualified_name:x.qualified_name,file_path:x.file_path}));
-        const checked=await ctx.db.withReadyIndex(tenant(ctx,a.project),async()=>{
-          const state=await ctx.db.indexReadState(tenant(ctx,a.project));
-          if (state.readiness!=='ready') return {ready:false,rows:[]};
-          const rows=await ctx.db.run(`UNWIND $refs AS ref
-            MATCH (n:${ROOT_LABEL} {user_id:$u, repo_name:$p, qualified_name:ref.qualified_name, file_path:ref.file_path})
-            WHERE NOT n:File AND NOT n:Folder AND NOT n:Project
-            RETURN DISTINCT n.qualified_name AS qualified_name, n.file_path AS file_path, labels(n) AS labels`,
-          {u:ctx.tenant.user_id,p:a.project,refs});
-          return {ready:true,rows};
-        });
-        if (checked?.ready) {
-          const resolved=new Map(checked.rows.map((r)=>[`${r.get?.('qualified_name') ?? r.qualified_name}\0${r.get?.('file_path') ?? r.file_path}`,r]));
-          for (const link of symbols) {
-            const row=resolved.get(`${link.qualified_name}\0${link.file_path}`);
-            if (!row) { link.status='unresolved'; continue; }
-            link.status='resolved'; link.target_id=`symbol:${link.file_path}::${link.qualified_name}`;
-            link.symbol={qualified_name:link.qualified_name,file_path:link.file_path,labels:row.get?.('labels') ?? row.labels ?? []};
-          }
-        }
-      } catch { /* An unavailable or rebuilding code index leaves symbol intent pending. */ }
-    }
     const result={ id:note.id, origin:note.origin, title:note.title, revision:note.revision ?? null, archived:!!note.archived,
       source:note.source ?? (note.source_path ? { kind:'repository_markdown',source_path:note.source_path } : undefined),
       ...(a.include_body ? { body:note.body } : { excerpt:note.body.slice(0,240) }),
       ...(note.origin==='authored' ? { links:note.links ?? [], created_at:note.created_at, updated_at:note.updated_at } : {}),
       outgoing:{...outgoing}, backlinks:read.backlinks, freshness:read.freshness,
-      incomplete_sources:projection.incomplete_sources, project:a.project };
+      incomplete_sources:[...new Set([...(projection.incomplete_sources ?? []),...(read.incomplete_sources ?? [])])], project:a.project };
     return result;
   });
 

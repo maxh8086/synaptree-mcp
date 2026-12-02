@@ -176,6 +176,11 @@ export function renderLocate(o) {
     }
     if (o.definitions > 3) lines.push(`# callers may be incomplete: ${o.definitions} definitions share this name; check search_code`);
   }
+  if (o.note_backlinks) {
+    lines.push(`note backlinks ${o.note_backlinks.items.length}${o.note_backlinks.has_more ? '+' : ''}`);
+    for (const note of o.note_backlinks.items) lines.push(`note:${JSON.stringify(String(note.id)).slice(1,-1)}`);
+    if (o.note_backlinks.partial) lines.push('# note backlinks are partial');
+  }
   return lines.join('\n');
 }
 

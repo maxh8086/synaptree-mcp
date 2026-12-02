@@ -6,6 +6,7 @@ import { walk } from './indexer.js';
 import { langForFile } from './langs.js';
 import { git } from './git.js';
 import { provenanceOf, callTrustOf } from './edge-evidence.js';
+import { authoredSymbolBacklinks } from './note-symbols.js';
 
 const testFile = /(^|.*\/)(tests?|__tests__|spec)\/.*|.*\.(test|spec)\.[a-z]+$/i;
 export const TEST_PATH = '(?i)' + testFile.source.replaceAll('\\/', '/');
@@ -115,7 +116,12 @@ export async function locate(ctx, { project, symbol, include_tests }, refresh = 
   }
   const t = { user_id: ctx.tenant.user_id, repo_name: project };
   const read = () => locateData(ctx, { project, symbol, include_tests }, note);
-  return ctx.db.withReadyIndex ? ctx.db.withReadyIndex(t, read) : read();
+  const result=await (ctx.db.withReadyIndex ? ctx.db.withReadyIndex(t, read) : read());
+  if (result.qualified_name && result.file_path) {
+    try { result.note_backlinks=await authoredSymbolBacklinks(ctx.db,t,{qualified_name:result.qualified_name,file_path:result.file_path}); }
+    catch { result.note_backlinks={items:[],has_more:false,partial:true}; }
+  }
+  return result;
 }
 
 async function locateData(ctx, { project, symbol, include_tests }, note) {

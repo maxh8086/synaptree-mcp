@@ -76,6 +76,26 @@ test('note relationship pages are capped and deterministic', () => {
     (e)=>e.status===409&&e.code==='cursor_expired');
 });
 
+test('get_note outgoing cursors bind only when the note has symbol intent', () => {
+  const projection=buildNoteProjection([
+    {id:'source',origin:'authored',title:'Source',body:'',links:[{type:'note',id:'target'},{type:'symbol',qualified_name:'p.fn',file_path:'src/a.js'}]},
+    {id:'target',origin:'authored',title:'Target',body:'',links:[]},
+    {id:'only-notes',origin:'authored',title:'Only notes',body:'',links:[{type:'note',id:'target'},{type:'note',id:'target-two'}]},
+    {id:'target-two',origin:'authored',title:'Target two',body:'',links:[]},
+  ]);
+  const first=resolveNotePage(projection,'source',{project:'p',limit:1,code_generation:'ready:policy:4'});
+  assert.ok(first.outgoing.next_cursor);
+  const cursor=JSON.parse(Buffer.from(first.outgoing.next_cursor,'base64url').toString('utf8'));
+  assert.deepEqual(Object.keys(cursor).sort(),['kind','offset','token','v']);
+  assert.equal(cursor.project,undefined);assert.equal(cursor.id,undefined);assert.equal(cursor.generation,undefined);
+  assert.equal(resolveNotePage(projection,'source',{project:'p',limit:1,code_generation:'ready:policy:4',outgoing_cursor:first.outgoing.next_cursor}).outgoing.items[0].form,'symbol');
+  assert.throws(()=>resolveNotePage(projection,'source',{project:'p',limit:1,code_generation:'ready:policy:5',outgoing_cursor:first.outgoing.next_cursor}),e=>e.code==='cursor_expired');
+  const notePage=resolveNotePage(projection,'only-notes',{project:'p',limit:1,code_generation:'ready:policy:4'});
+  const noteCursor=JSON.parse(Buffer.from(notePage.outgoing.next_cursor,'base64url').toString('utf8'));
+  assert.equal(noteCursor.project,'p');assert.equal(noteCursor.id,'only-notes');assert.equal(noteCursor.direction,'outgoing');
+  assert.equal(noteCursor.token,undefined);
+});
+
 test('legacy ADR aliases share one canonical Git note and backlink identity', () => {
   const projection=buildNoteProjection([
     {id:'repo:docs/adr/007.md',origin:'repo',title:'Rollback policy',source_path:'docs/adr/007.md',body:'# Rollback policy\n## Recovery'},
