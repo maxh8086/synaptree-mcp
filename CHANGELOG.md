@@ -3,37 +3,60 @@
 ## Unreleased
 
 ### Added
+
+#### Document search and indexing
+
 - `search_documents` can find text recognised from PNG and JPEG files. Off by default (`SYNAPTREE_IMAGE_OCR=1`); English OCR runs on the local CPU and only during an explicit `index_repository`, never on read-tool refreshes. Image hits have no `line` or `page` and carry `ocr: true`. The OCR packages (`tesseract.js` 7.0.0, `tesseract.js-core` 7.0.0, `@tesseract.js-data/eng` 1.0.0) are installed separately, and `WITH_OCR=1` bakes them into the Docker image. Recognised text is stored in the graph and can contain secrets; see the README.
 - Semgrep findings now have an opt-in live check (`SYNAPTREE_SEMGREP_CMD` plus `SYNAPTREE_TEST_NEO4J_URI`) that runs `check_changes` with a real Semgrep and no scan stub.
 - Full-profile `search_documents` indexes bounded Markdown sections and local PDF text pages with exact Unicode-token search and tenant/project-scoped excerpts. PDF edits are refreshed through `index_repository`; extraction uses local parser assets and does not perform OCR.
 - Local indexing recognizes Zig and Objective-C through the shared Tree-sitter extractor. Dart is indexed through a vendored, pinned ABI 14 grammar (`grammars/tree-sitter-dart.wasm`, MIT, `tree-sitter-dart-orchard@0.7.1`) because the bundled ABI 15 grammar cannot load on the current runtime. See `docs/language-coverage-baseline.md` for the runtime inventory and the Dart gate.
+
+#### Code graph and traces
+
 - `ask_flow` now returns a bounded, tenant-scoped `synaptree-flow-evidence/1` package with stored edge direction and provenance, continuous paths, source references, explicit coverage and host-neutral grounding guidance. It does not invoke a model. The Trace inspector renders this evidence. The Chat tab directs users to select an indexed node first.
 - `get_architecture` now includes bounded, deterministically ordered fan-in and fan-out hotspots from distinct trusted `CALLS` symbols in a ready index. Test files are excluded, and each row includes its symbol and source location; the Architecture tab displays both rankings.
 - Graph edges now persist deterministic `provenance` (`extracted`, `resolved`, `inferred`, or `ambiguous`). Trace API, `trace_path`, and `locate` expose edge evidence separately from call trust; only `CALLS` in a ready index are trusted. Reference policy v3 rebuilds prior links with provenance.
 - `trace_path` accepts an optional `target` for bounded directed shortest paths over trusted `CALLS` edges, with explicit outcomes for unknown or ambiguous endpoints, zero-hop identity, disconnected symbols, and routes beyond the hop limit. Existing one-symbol trace responses are unchanged.
 - Code graph call precision: v2 stored references distinguish absent, parsed and opaque receivers. Bare calls remain trusted; known receiver calls require binding evidence, unresolved parsed receivers remain labeled `CALL_REFERENCE` candidates, and opaque regex or chained receiver calls are not linked. The verified `ctx.llm.test()` call is trusted only after a bounded `cli.js` boot/object-field/`createApp(ctx)` proof tied to the sibling `llm.js` class.
 - Project-scoped index readiness and writer fencing protect v2 rebuilds. Graph readers verify ready policy/revision before and after reads, failed or incomplete builds remain unavailable for retry, and unchanged refreshes keep revisions stable. Imported graphs use an explicit unverified state and imported `CALLS` become inferred `CALL_REFERENCE` edges.
+
+#### Project notes
+
 - Neo4j-authored project notes add `search_notes`, `get_note`, `save_note`, and `set_note_state` without changing the core tool profile. Stable scoped IDs, request-key replay, compare-and-set revisions, archive/restore, typed link intent, atomic JSON backup/restore, and explicit read-only legacy eligibility are included.
 - Note reads now include an on-demand read-only projection of tracked `README.md` and Markdown under `docs/`, with stable path IDs, wikilink and relative-link resolution, duplicate heading anchors, generation-bound cursors, bounded outgoing/backlink pages, canonical Git ADR aliases, and explicit unresolved, ambiguous, archived, and code-index pending symbol states. Incomplete source scans remain visible in read freshness.
 - Authored-note symbol links now resolve by exact path and qualified name in a ready, fresh code index, with bounded canonical source metadata and code-revision-bound outgoing cursors. `locate` returns bounded reverse links from active authored-note metadata, with capped scans and explicit partial coverage; note bodies and legacy ADRs are not scanned.
+
+#### UI and HTML export
+
 - The UI now has Trace and Graph modes in the same workspace, with a deterministic network view for the current filtered trace and whole-project note browsing through bounded, generation-bound API pages. The prior Graph table is labeled Table and remains available through its old `tab=Graph` URL.
 - `GET /api/v1/export/html` and the UI "Export project HTML" button save a whole-project, read-only, offline HTML snapshot of the code graph with `folder`, `file`, `language` and `edge_types` filters. It is capped at 2,000 nodes, 5,000 edges and 5 MB (HTTP 413 beyond that), exposes only file paths and symbol names, and cannot be imported. The MCP tool `export_html` returns stats and a route only.
+
+#### Change and overlap checks
+
 - `check_changes` accepts an optional `head` (must be the checked-out commit) and reports the compared base, head and index SHAs, a dirty-tree flag, a per-site caller trust and provenance, and a `summary` for PR review. A stale index forces `clean` to false.
 - `check_overlap` (read-only) reports, for 2 to 4 local refs in one checkout, each pair's merge base, stacking, textual conflicts from `git merge-tree` (high risk), shared files and shared sensitive paths (medium), with `unknown` whenever a check did not run or a file was skipped. Evidence is textual and file-level only; it never reports a pair as safe. Writes go to a temp object directory that is removed afterwards.
 - `check_overlap` lists renames per ref as notes (`# <ref>: renamed <old> -> <new>`, at most 5 then a count). The comparison still treats a rename as delete plus add, so shared files do not follow renames. A failed rename check adds a `renames not detected` note and does not change risk.
 - `check_overlap` compares symbols (functions, methods, classes) in shared files of JavaScript, TypeScript, TSX, Python and Dart. A symbol that both sides changed since the merge base is `symbol_both_changed` (medium risk) and is listed in `shared_symbols` (capped at 100 per pair). Decorators, annotations and leading comments belong to the symbol below them, and code outside symbols is not compared. Allowlisted files that cannot be read or parsed, or are over 1 MB or past the deadline, make the pair `unknown` and are listed in `symbols_not_compared`. A stacked pair gets an `order_hint` from git ancestry; other pairs report `order_hint_status` `no_evidence`. Renamed or moved symbols are not matched.
 - `check_overlap` adds import-based order hints for JavaScript and TypeScript. When one ref adds an export and the other newly imports or re-exports it by name through a relative path that `resolveSpec` resolves, the exporting ref goes first (`order_hint` reason `imports_added_export`, status `from_import`, with evidence). A removed export that the other ref newly imports is an `imports_removed_symbol` WARNING (medium risk), with no order. A cycle gives status `cycle`; an unreadable or unparsable changed file, a skipped file or the deadline gives `incomplete`; neither gives a hint. `export *`, default and namespace imports, `require`, dynamic import and bare specifiers are not evidence. A `.js` specifier reaches a `.ts` file only as `resolveSpec` does.
 
+#### Tool profile and guardrail checks
+
 - `SYNAPTREE_TOOLS=core|all` (default `all`) limits the MCP tool list to the finding and checking tools. Any other value stops startup. MCP calls now reject unknown arguments; the HTTP API is unchanged.
 - `locate` returns a symbol's code and direct callers in one lookup.
 - `check_changes` lists findings for the changes since a base: completion gate reasons and findings, removed symbols still referenced, and callers of changed symbols. Read-only.
 - Repository guardrails: path validation, pinned repository manifests, a Claude Code hook, and an audited completion gate with Semgrep 1.187.0 and duplicate-body checks.
+
+#### Graph storage and semantic memory
+
 - GraphRAG schema on Neo4j 5.26 Community: `ASTNode` and `SemanticNode` labels with composite keys, and the 384-dimension cosine vector index `semantic_memory_index`. Embeddings are stored as `LIST<FLOAT>`. `npm run graph:setup` applies the schema.
 - Local CPU embeddings with `@huggingface/transformers` (`Xenova/bge-small-en-v1.5`, quantised by default). The model is downloaded from huggingface.co on first use and cached under `<data dir>/models`.
 - JavaScript and TypeScript AST graph built with Babel, with `IMPORTS`, `EXPORTS`, `IMPLEMENTS` and `CALLS` edges: new tool `synaptree_map_codebase`, a file watcher that keeps it current, and `npm run graph:ingest`.
 - Semantic memory: new tools `synaptree_record_decision` (writes Markdown to `.synaptree/memory/` and indexes it) and `synaptree_search_memory` (vector similarity plus code relationships), a header-preserving Markdown chunker and a memory-folder watcher.
 - New variables `SYNAPTREE_AST_WATCH`, `SYNAPTREE_MODEL_DIR` and `SYNAPTREE_EMBED_DTYPE`.
 - Optional `docker-compose.memory.yml`, a writable `.synaptree/memory/` mount for one project, and a `.dockerignore`.
+
+#### Agent guardrails and export
+
 - Guardrails for agents: new tools `record_decision`, `set_phase`, `create_doc`, `link_doc`, `manage_ledger`, `complete_doc` and `guardrail_status`. Project-scoped MCP responses get a one-line status line (HUD) once the project has guardrail state. Per-project state is kept in the synaptree store, not in the repository.
 - Guardrails: new tools `get_scoped_node`, `claim_task` and `finish_project`, and a new terminal `complete` phase, reachable only from `implementation`.
 - Guardrails: decision scope (`doc` or `project`), `applies_to` on `record_decision`, and `decisions` on `create_doc` and `link_doc`, with an orphan gate (`orphan_decisions`, `unmanifested_docs`). Legacy decisions without a scope count as project-scoped.
