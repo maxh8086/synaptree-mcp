@@ -108,3 +108,12 @@ export function download(blob, name) {
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
+
+// Whole-project HTML: the route answers JSON { filename, html, stats }; a failed cap check throws its message.
+export async function downloadHtmlExport(url) {
+  const r = await fetch(url);
+  const body = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(body.error ?? `export failed (${r.status})`);
+  download(new Blob([body.html], { type: 'text/html' }), body.filename);
+  return body.stats;
+}

@@ -4,10 +4,9 @@ import { DEFAULT_IGNORE_DIRS } from './constants.js';
 import { git } from './git.js';
 import { applyChanges, indexRepository } from './indexer.js';
 import { makeEmbedder } from './llm.js';
+import { HttpError } from './http-error.js';
 
-export class HttpError extends Error {
-  constructor(status, message, extra = {}) { super(message); this.status = status; this.extra = extra; }
-}
+export { HttpError };
 
 export const pkey = (ctx, project) => `${ctx.tenant.user_id}/${project}`;
 export const meta = (ctx, p) => ctx.store.get('projects', {})[pkey(ctx, p)] ?? {};

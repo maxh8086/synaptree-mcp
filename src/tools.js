@@ -33,6 +33,7 @@ import { buildNoteProjection, decodeNoteCursor, encodeNoteCursor, listRepository
 import { noteGraphResult } from './note-graph.js';
 import { enrichSymbolLinks, lookupNoteSymbols } from './note-symbols.js';
 import { callTrustOf } from './edge-evidence.js';
+import { loadProjectGraph } from './graph-load.js';
 
 const ASK_FLOW_EDGES = ['CALLS', 'CALL_REFERENCE', 'USAGE', 'IMPLEMENTS', 'INHERITS', 'USES_TYPE', 'IMPORTS'];
 const ASK_FLOW_LIMITS = Object.freeze({ edgeFanout: 16, paths: 32, bytes: 32 * 1024, timeoutMs: 5000 });
@@ -991,12 +992,7 @@ export function buildTools() {
   add('export_graph', 'Export the graph of a project (nodes, edges, annotations) as JSON for backup or transfer. Read-only; embeddings are omitted.', { project },
     async (ctx, a) => {
       const p = { u: ctx.tenant.user_id, r: a.project };
-      const nodes = await ctx.db.run(`MATCH (n:${ROOT_LABEL} {user_id:$u, repo_name:$r}) WHERE coalesce(n.document_only,false)=false RETURN properties(n) AS p, labels(n) AS l`, p);
-      const candidateEdges = await ctx.db.run(`MATCH (a:${ROOT_LABEL} {user_id:$u, repo_name:$r})-[e]->(b:${ROOT_LABEL} {user_id:$u, repo_name:$r})
-        WHERE coalesce(a.document_only,false)=false AND coalesce(b.document_only,false)=false
-        RETURN a.qualified_name AS \`from\`, b.qualified_name AS \`to\`, type(e) AS type, e.line AS line, e.lines AS lines, e.observed AS observed, e.ambiguous AS ambiguous`, p);
-      const exportedNames = new Set(nodes.map((x) => x.p.qualified_name));
-      const edges = candidateEdges.filter((e) => exportedNames.has(e.from) && exportedNames.has(e.to));
+      const { nodes, edges } = await loadProjectGraph(ctx.db, p);
       return {
         format: 'synaptree-export/1', project: a.project,
         nodes: nodes.map((x) => { const { user_id, repo_name, embedding, source, refs, document_content, document_terms, document_scope,

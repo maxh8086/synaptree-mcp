@@ -8,6 +8,8 @@ import { createMcpServer, runTool } from './mcp.js';
 import { applyChanges, indexFiles } from './indexer.js';
 import { setMeta } from './tools.js';
 import { provenanceOf, callTrustOf } from './edge-evidence.js';
+import { loadHtmlGraph } from './graph-load.js';
+import { buildHtml } from './html-export.js';
 
 // Edges that describe runtime flow; structural edges (DEFINES, MEMBER_OF…) would only clutter a trace.
 const laneOf = (f = '') => (/auth|session|guard|middleware/i.test(f) ? 'CONTROL' : /db|repo|store|model|schema|cache/i.test(f) ? 'PERSISTENCE' : /log|metric|audit|trace/i.test(f) ? 'OBSERVABILITY' : 'ENTRYPOINT');
@@ -45,7 +47,7 @@ export function createApp(ctx) {
 
   api.get('/projects', wrap(async (r) => {
     const result=await runTool(ctx,'list_projects',{...r.query});
-    return { ...result, capabilities:{ ...(result.capabilities ?? {}), note_graph:true } };
+    return { ...result, capabilities:{ ...(result.capabilities ?? {}), note_graph:true, html_export:true } };
   }));
   api.get('/note-graph', wrap(async (r) => {
     const q=r.query;
@@ -122,6 +124,21 @@ export function createApp(ctx) {
         { u, r: project, all, types: FLOW_EDGES });
       return { nodes, edges: edges.map((edge) => ({ ...edge, provenance: provenanceOf(edge), call_trust: callTrustOf(edge.type, true) })) };
     });
+  }));
+  // Whole-project HTML snapshot: { filename, html, stats }. Caps and filters are enforced in graph-load and html-export.
+  api.get('/export/html', wrap(async (r) => {
+    const q = r.query;
+    if (!q.project) throw Object.assign(new Error('project is required'), { status: 400, extra: { code: 'project_required' } });
+    const lim = (v) => (v === undefined || v === '' ? undefined : Number(v));
+    const args = {
+      project: q.project, folder: q.folder || undefined, file: q.file || undefined, language: q.language || undefined,
+      edge_types: q.edge_types ? String(q.edge_types).split(',').map((t) => t.trim()).filter(Boolean) : undefined,
+      limits: { maxNodes: lim(q.max_nodes), maxEdges: lim(q.max_edges) },
+    };
+    const graph = await readyRead(q.project, () => loadHtmlGraph(ctx, args));
+    const html = buildHtml({ project: q.project, nodes: graph.nodes, edges: graph.edges, limits: args.limits });
+    const safeName = String(q.project).replace(/[^A-Za-z0-9._-]/g, '_');
+    return { filename: `${safeName}-graph.html`, html, stats: { nodes: graph.nodes.length, edges: graph.edges.length, bytes: Buffer.byteLength(html, 'utf8') } };
   }));
   api.post('/adr', tool('manage_adr'));
   api.post('/query', tool('query_graph'));
