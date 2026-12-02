@@ -389,6 +389,13 @@ export class Db {
     return new Map(rows.map((row) => [row.p, Number(row.version?.toNumber?.() ?? row.version)]));
   }
 
+  // Image records: version per path, or null while pending (no version yet).
+  async imageVersions(t) {
+    const rows = await this.run(`MATCH (f:File {user_id:$u, repo_name:$r}) WHERE f.language = 'image'
+      RETURN f.file_path AS p, f.image_extraction_version AS version`, { u: t.user_id, r: t.repo_name });
+    return new Map(rows.map((row) => [row.p, row.version == null ? null : Number(row.version?.toNumber?.() ?? row.version)]));
+  }
+
   async documentIndexReady() {
     const rows = await this.run(`SHOW FULLTEXT INDEXES YIELD name, state WHERE name = 'document_fulltext_idx' RETURN state`);
     return rows[0]?.state === 'ONLINE';

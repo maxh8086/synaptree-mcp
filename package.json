@@ -54,10 +54,27 @@
     "oracledb": "^6.6.0",
     "pg": "^8.12.0"
   },
+  "peerDependencies": {
+    "@tesseract.js-data/eng": "1.0.0",
+    "tesseract.js": "7.0.0",
+    "tesseract.js-core": "7.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@tesseract.js-data/eng": {
+      "optional": true
+    },
+    "tesseract.js": {
+      "optional": true
+    },
+    "tesseract.js-core": {
+      "optional": true
+    }
+  },
   "allowScripts": {
     "oracledb": false,
     "odbc": true,
-    "esbuild": true
+    "esbuild": true,
+    "tesseract.js": false
   },
   "devDependencies": {
     "esbuild": "^0.25.0",
