@@ -10,6 +10,7 @@ export const OVERLAP_SCOPE = 'textual + file evidence only; not semantic, build 
 const DEFAULT_MAX_FILES = 200;
 const DEFAULT_DEADLINE_MS = 60_000;
 const GIT_TIMEOUT_MS = 30_000;
+const RENAME_NOTE_CAP = 5;
 const SEVERITY_RANK = { ERROR: 0, WARNING: 1, INFO: 2 };
 // Worst first. unknown outranks medium and low, but not high.
 const RISK_RANK = { high: 0, unknown: 1, medium: 2, low: 3 };
@@ -95,16 +96,34 @@ async function writeTreeMerge(run, root, a, b, alternates, timeout) {
 
 // Legacy three-argument merge-tree (git before 2.38). It writes nothing. Its "changed in both" header also
 // appears for clean merges, so a file counts as conflicted only when its hunk carries conflict markers.
+// A "removed in local|remote" section is a conflict only when the surviving side's blob differs from the base:
+// an equal blob is a clean delete.
 function parseLegacy(stdout) {
   const files = new Set();
   let current = null;
+  let removed = null; // { survivor: 'our' | 'their', blobs: { base, our, their }, path }
+  const flush = () => {
+    if (removed?.path && removed.blobs.base && removed.blobs[removed.survivor]
+      && removed.blobs.base !== removed.blobs[removed.survivor]) files.add(removed.path);
+    removed = null;
+  };
   for (const line of stdout.split('\n')) {
+    const gone = /^removed in (local|remote)$/.exec(line);
+    if (gone) {
+      flush(); current = null;
+      removed = { survivor: gone[1] === 'remote' ? 'our' : 'their', blobs: {}, path: null };
+      continue;
+    }
+    const side = /^ {2}(base|our|their)\s+\d+ ([0-9a-f]+) (.+)$/.exec(line);
+    if (removed && side) { removed.blobs[side[1]] = side[2]; removed.path = side[3]; continue; }
+    if (removed) flush();
     if (line === 'changed in both') { current = null; continue; }
     const our = /^ {2}our\s+\d+ \S+ (.+)$/.exec(line);
     if (our) { current = our[1]; continue; }
     if (/^[a-z]/i.test(line)) { current = null; continue; }
     if (current && /^\+*(<{7}|={7}|>{7})( |$)/.test(line)) files.add(current);
   }
+  flush();
   return [...files].sort(byCodePoint);
 }
 
@@ -118,6 +137,40 @@ async function mergeTree(run, root, st, a, b, mergeBase, timeout) {
   const res = await run(root, ['merge-tree', mergeBase, a, b], { timeout });
   if (res.code !== 0) return { ran: false, reason: `legacy merge-tree exited ${res.code}` };
   return { ran: true, legacy: true, conflicts: parseLegacy(res.stdout) };
+}
+
+// Renames on one side, for notes only: the comparison above still uses --no-renames. Commit-to-commit, and a
+// failure here never changes risk. Each distinct rename of one ref is recorded once.
+async function noteRenames(run, root, st, ref, mergeBase, sha, timeout) {
+  if (Date.now() >= st.deadline) return;
+  let res;
+  try {
+    res = await run(root, ['diff', '--name-status', '-z', '-M', '--diff-filter=R', mergeBase, sha], { timeout });
+  } catch (error) {
+    res = { code: null, stderr: String(error?.message ?? error) };
+  }
+  if (res.code !== 0) {
+    const note = clip(`# ${ref}: renames not detected`, 300);
+    if (!st.notes.includes(note)) st.notes.push(note);
+    return;
+  }
+  const parts = res.stdout.split('\0');
+  for (let i = 0; i + 2 < parts.length; i += 3) {
+    if (!parts[i].startsWith('R')) continue;
+    const from = parts[i + 1]; const to = parts[i + 2];
+    const key = `${ref}\0${from}\0${to}`;
+    if (st.renameKeys.has(key)) continue;
+    st.renameKeys.add(key);
+    st.renames.push({ ref, from, to });
+  }
+}
+
+function renameNotes(renames) {
+  const notes = renames.slice(0, RENAME_NOTE_CAP).map(({ ref, from, to }) => clip(
+    `# ${ref}: renamed ${from} -> ${to}, compared as delete plus add; shared files do not follow renames`, 300,
+  ));
+  if (renames.length > RENAME_NOTE_CAP) notes.push(`# +${renames.length - RENAME_NOTE_CAP} more renames not listed`);
+  return notes;
 }
 
 // One pair, in input order. Returns the pair record, its items and the per-side file lists it used.
@@ -153,6 +206,8 @@ async function comparePair(run, root, st, ref, i, j) {
     for (const file of side.skipped) st.skipped[index].set(file, 'over_cap');
     for (const [file] of side.kept) st.files[index].add(file);
   }
+  await noteRenames(run, root, st, a, mergeBase, ref[i].sha, timeout);
+  await noteRenames(run, root, st, b, mergeBase, ref[j].sha, timeout);
   const skipped = sideA.skipped.length > 0 || sideB.skipped.length > 0;
   const namesA = new Set(sideA.kept.map(([file]) => file));
   const shared = sideB.kept.map(([file]) => file).filter((file) => namesA.has(file)).sort(byCodePoint);
@@ -215,6 +270,8 @@ export async function checkOverlap(ctx, { project, refs, max_findings = 20 }, op
     mode: 'write-tree',
     alternates: await alternatesFor(run, root),
     notes: [],
+    renames: [],
+    renameKeys: new Set(),
     deadline: Date.now() + (opts.deadlineMs ?? DEFAULT_DEADLINE_MS),
     maxFiles: opts.maxFiles ?? DEFAULT_MAX_FILES,
     files: resolved.map(() => new Set()),
@@ -233,6 +290,7 @@ export async function checkOverlap(ctx, { project, refs, max_findings = 20 }, op
     }
   }
   if (pairs.some((p) => p.risk_reason === 'deadline')) st.notes.push('# total deadline reached: pairs not compared are unknown');
+  st.notes.push(...renameNotes(st.renames));
 
   items.sort((x, y) => (SEVERITY_RANK[x.severity] ?? 3) - (SEVERITY_RANK[y.severity] ?? 3)
     || byCodePoint(x.where ?? '', y.where ?? '') || byCodePoint(x.rule, y.rule));
