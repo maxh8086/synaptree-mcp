@@ -34,6 +34,7 @@ import { getEligibleLegacyNote, listEligibleLegacyNotes, legacyNoteExcerpt } fro
 import { buildNoteProjection, decodeNoteCursor, encodeNoteCursor, listRepositoryNotes, resolveNotePage } from './note-projection.js';
 import { noteGraphResult } from './note-graph.js';
 import { enrichSymbolLinks, lookupNoteSymbols } from './note-symbols.js';
+import { assembleRefactorCandidates } from './refactor-candidates.js';
 import { callTrustOf } from './edge-evidence.js';
 import { loadProjectGraph, loadHtmlGraph, htmlExportArgs, htmlFilename } from './graph-load.js';
 import { buildHtml } from './html-export.js';
@@ -386,7 +387,7 @@ export async function chooseDepth(requested, limit, measure) {
 export function buildTools() {
   const T = [];
   const fmt = z.enum(['compact', 'json']).optional().describe('compact (default, token-lean text) or json (full object)');
-  const add = (name, description, shape, handler, compact) => T.push({ name, description, schema: z.object(compact ? { ...shape, format: fmt } : shape), handler, compact });
+  const add = (name, description, shape, handler, compact) => T.push({ name, description, schema: z.object(compact ? { ...shape, format: shape.format ?? fmt } : shape), handler, compact });
 
   add('index_repository', 'Index (or incrementally refresh) a local repository into the graph. Reads files only; never modifies the repo. Use when the user says "index this repo": pass root_path as the current working directory (absolute) and project as that folder\'s name.',
     { project, root_path: z.string().optional(), force: z.boolean().optional() },
@@ -799,10 +800,13 @@ export function buildTools() {
       });
     }, C.renderQueryGraph);
 
-  add('get_architecture', 'Overview: counts by label and edge type, languages, top folders, and bounded trusted CALLS hotspots.', { project },
+  add('get_architecture', 'Overview: counts by label and edge type, languages, top folders, and bounded trusted CALLS hotspots.', { project, include_refactor_candidates: z.boolean().optional(), format: z.string().optional() },
     async (ctx, a) => {
+      const wantsCandidates = a.include_refactor_candidates === true;
+      if (wantsCandidates && a.format !== undefined && !['compact', 'json'].includes(a.format)) throw new HttpError(400, 'format must be compact or json');
       const p = { u: ctx.tenant.user_id, r: a.project };
-      return readyGraphRead(ctx, a.project, async () => {
+      let graphRevision = null;
+      const legacy = await readyGraphRead(ctx, a.project, async () => {
         const labels = await ctx.db.run(`MATCH (n:${ROOT_LABEL} {user_id:$u, repo_name:$r}) UNWIND labels(n) AS l WITH l WHERE l <> '${ROOT_LABEL}' RETURN l AS label, count(*) AS count ORDER BY count DESC`, p);
         const edges = await ctx.db.run(`MATCH (a:${ROOT_LABEL} {user_id:$u, repo_name:$r})-[e]->() RETURN type(e) AS type, count(e) AS count ORDER BY count DESC`, p);
         const langs = await ctx.db.run(`MATCH (f:File {user_id:$u, repo_name:$r}) RETURN f.language AS language, count(*) AS files ORDER BY files DESC`, p);
@@ -828,9 +832,15 @@ export function buildTools() {
           ...fanIn.map((row) => ({ ...row, direction: 'in', callers: row.count })),
           ...fanOut.map((row) => ({ ...row, direction: 'out', callees: row.count })),
         ];
+        if (wantsCandidates && ctx.db.indexReadState) {
+          try { graphRevision = (await ctx.db.indexReadState({ user_id: ctx.tenant.user_id, repo_name: a.project }))?.revision ?? null; } catch { graphRevision = null; }
+        }
         return { labels, edges, languages: langs, hotspots };
       });
-    });
+      if (!wantsCandidates) return legacy;
+      const candidates = await assembleRefactorCandidates(ctx, a.project, { graphRevision, indexSha: meta(ctx, a.project).index_sha });
+      return { ...legacy, refactor_candidates: candidates };
+    }, C.renderArchitecture);
 
   add('get_graph_schema', 'Node labels and edge types the graph can contain, plus which are populated for this project.', { project: project.optional() },
     async (ctx, a) => {

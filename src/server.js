@@ -64,7 +64,11 @@ export function createApp(ctx) {
     return runTool(ctx, 'search_graph', { project, limit: 100 });
   }));
   api.get('/snippet', tool('get_code_snippet'));
-  api.get('/architecture', tool('get_architecture'));
+  api.get('/architecture', wrap(async (r) => {
+    const value = r.query.include_refactor_candidates;
+    if (value !== undefined && value !== 'true' && value !== 'false') throw Object.assign(new Error('include_refactor_candidates must be true or false'), { status: 400 });
+    return runTool(ctx, 'get_architecture', { ...r.query, ...(value === undefined ? {} : { include_refactor_candidates: value === 'true' }) });
+  }));
   // Trace in the shape the UI draws: { nodes:[{id,name,file,kind,lane}], edges:[{from,to,type}] }.
   // `symbol` may be a qualified name or a plain name; the first match is the root.
   api.get('/trace', wrap(async (r) => {

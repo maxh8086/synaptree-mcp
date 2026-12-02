@@ -686,3 +686,36 @@ test('exact refs survive storage and choose the first three qualified names', as
   assert.deepEqual(JSON.parse(raw).pending,[{...doc.ast.refs[0],filePath:doc.rel,fromQn:'proj.notes.md'}]);
   assert.deepEqual(staticEdges(db).map((e) => e.to),['proj.a.f','proj.b.f','proj.c.f']);
 });
+
+test('source facts survive index writes, unchanged legacy skips, and force backfills local source', async () => {
+  const db = fakeDb(), rel = 'legacy.js', source = 'first\r\nsecond\r\n';
+  await indexFiles(db, T, 'proj', [{ rel, source }]);
+  let file = db.files.get(rel).nodes.find((node) => node.label === 'File');
+  assert.equal(file.physical_lines, 2);
+  assert.equal(file.generated_header, false);
+  delete file.physical_lines;
+  delete file.generated_header;
+  assert.equal((await indexFiles(db, T, 'proj', [{ rel, source }])).skipped, 1);
+  assert.equal(db.files.get(rel).nodes.find((node) => node.label === 'File').physical_lines, undefined);
+  assert.equal((await indexFiles(db, T, 'proj', [{ rel, source }], { force: true })).indexed, 1);
+  file = db.files.get(rel).nodes.find((node) => node.label === 'File');
+  assert.equal(file.physical_lines, 2);
+  assert.equal(file.generated_header, false);
+});
+
+test('local source refresh skips missing legacy facts until a forced re-index', async (t) => {
+  const db = fakeDb(), rel = 'legacy.js', source = ['first', 'second', ''].join(String.fromCharCode(13, 10)), root = tmp();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  put(root, rel, source);
+  await indexRepository(db, T, 'proj', root);
+  let file = db.files.get(rel).nodes.find((node) => node.label === 'File');
+  assert.equal(file.physical_lines, 2);
+  delete file.physical_lines;
+  delete file.generated_header;
+  assert.equal((await indexRepository(db, T, 'proj', root)).skipped, 1);
+  assert.equal(db.files.get(rel).nodes.find((node) => node.label === 'File').physical_lines, undefined);
+  assert.equal((await indexRepository(db, T, 'proj', root, { force: true })).indexed, 1);
+  file = db.files.get(rel).nodes.find((node) => node.label === 'File');
+  assert.equal(file.physical_lines, 2);
+  assert.equal(file.generated_header, false);
+});

@@ -13,6 +13,7 @@
 
 #### Code graph and traces
 
+- `get_architecture` accepts `include_refactor_candidates: true` for up to 10 file and 10 folder candidates, ranked by recent commits and physical lines with distinct caller/callee file counts. A one-time force re-index backfills source-size facts; when history is unavailable, candidates sort by size. History requires an ordinary full local clone and matches current paths, so commits under earlier file names are not counted.
 - `ask_flow` now returns a bounded, tenant-scoped `synaptree-flow-evidence/1` package with stored edge direction and provenance, continuous paths, source references, explicit coverage and host-neutral grounding guidance. It does not invoke a model. The Trace inspector renders this evidence. The Chat tab directs users to select an indexed node first.
 - `get_architecture` now includes bounded, deterministically ordered fan-in and fan-out hotspots from distinct trusted `CALLS` symbols in a ready index. Test files are excluded, and each row includes its symbol and source location; the Architecture tab displays both rankings.
 - Graph edges now persist deterministic `provenance` (`extracted`, `resolved`, `inferred`, or `ambiguous`). Trace API, `trace_path`, and `locate` expose edge evidence separately from call trust; only `CALLS` in a ready index are trusted. Reference policy v3 rebuilds prior links with provenance.

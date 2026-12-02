@@ -5,6 +5,7 @@ import { langForFile } from './langs.js';
 import { parseSource } from './parser.js';
 import { extractTree, extractLite, extractResource, extractMarkdown } from './extract.js';
 import { buildFile, linkRefs, NameIndex, resolveImports, proveLlmBinding } from './linker.js';
+import { deriveSourceFacts } from './refactor-candidates.js';
 import { DEFAULT_IGNORE_DIRS, REFS_VERSION, currentRefs } from './constants.js';
 import { ignoredPaths } from './gitignore.js';
 import { DOCUMENT_EXTRACTION_VERSION, documentScope } from './document.js';
@@ -326,6 +327,7 @@ async function applyChanges(db, t, project, files, removals, { force, grammarsDi
         documentRoot: hasMarkdownDocument ? documentResourceRoot(project, rel, 'markdown') : null });
       const file = f.nodes.find((n) => n.label === 'File');
       file.sha256 = hash;
+      if (typeof source === 'string') Object.assign(file, deriveSourceFacts(source));
       if (hasMarkdownDocument) {
         file.document_extraction_version = DOCUMENT_EXTRACTION_VERSION;
         const scope = documentScope(t.user_id, project);

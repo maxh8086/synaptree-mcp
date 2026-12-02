@@ -188,6 +188,20 @@ export function renderLocate(o) {
 const sha7 = (sha) => (sha ? sha.slice(0, 7) : 'none');
 const quoteOutput = (value) => JSON.stringify(String(value)).replace(/[\u007f-\u009f\u2028\u2029]/g, (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`);
 
+export function renderArchitecture(out) {
+  if (!out.refactor_candidates) return JSON.stringify(out, null, 2);
+  const c = out.refactor_candidates;
+  const legacy = Object.fromEntries(Object.entries(out).filter(([key]) => key !== 'refactor_candidates'));
+  const lines = [JSON.stringify(legacy, null, 2)];
+  lines.push(`refactor candidates ${c.status}${c.reason ? ` reason ${c.reason}` : ''} order ${c.order ?? 'unknown'} revision ${c.revision ?? 'unknown'} window ${c.window_start ?? 'unknown'}..${c.window_end ?? 'unknown'}`);
+  const metric = (v) => v === null || v === undefined ? 'unknown' : v;
+  lines.push(`files ${c.files?.length ?? 0}/${c.file_total ?? 0} median ${metric(c.file_median_lines)}`);
+  for (const f of c.files ?? []) lines.push(`${quoteOutput(f.path)} lines ${metric(f.physical_lines)} commits ${metric(f.recent_commits)} calling files ${metric(f.calling_files)} called files ${metric(f.called_files)}`);
+  lines.push(`folders ${c.folders?.length ?? 0}/${c.folder_total ?? 0} median ${metric(c.folder_median_lines)}`);
+  for (const f of c.folders ?? []) lines.push(`${quoteOutput(f.path)} lines ${metric(f.physical_lines)} commits ${metric(f.recent_commits)} calling files ${metric(f.calling_files)} called files ${metric(f.called_files)}`);
+  if (c.omitted_files_without_source_facts > 0) lines.push(`files omitted without source facts ${c.omitted_files_without_source_facts}`);
+  return lines.join('\n');
+}
 export function renderChangeCheck(o) {
   const head = `base ${o.base ?? 'unknown'}, ${o.files ?? 'unknown'} files changed, ${o.clean ? 'clean' : `${o.blocking} blocking`}`;
   const s = o.summary;
