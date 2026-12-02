@@ -68,17 +68,32 @@ async function alternatesFor(run, root) {
 }
 
 // Changed files from the merge base to one commit, sorted by path. Commit-to-commit only; never the work tree.
+// --raw gives each file's old and new mode, so a submodule (160000) is seen without another git call.
 async function changedSince(run, root, mergeBase, sha, maxFiles, timeout) {
-  const res = await run(root, ['diff', '--name-status', '-z', '--no-renames', mergeBase, sha], { timeout });
+  const res = await run(root, ['diff', '--raw', '-z', '--no-renames', mergeBase, sha], { timeout });
   if (res.code !== 0) throw new Error(`git diff exited ${res.code}`);
   const parts = res.stdout.split('\0');
-  const entries = [];
+  const entries = []; const modes = new Map();
   for (let i = 0; i + 1 < parts.length; i += 2) {
-    const status = parts[i]; const file = parts[i + 1];
-    if (status && file) entries.push([file, status[0]]);
+    const meta = parts[i].split(' '); const file = parts[i + 1];
+    if (meta.length === 5 && file) {
+      entries.push([file, meta[4][0]]);
+      modes.set(file, [meta[0].slice(1), meta[1]]);
+    }
   }
   entries.sort(([a], [b]) => byCodePoint(a, b));
-  return { kept: entries.slice(0, maxFiles), skipped: entries.slice(maxFiles).map(([file]) => file) };
+  return { kept: entries.slice(0, maxFiles), skipped: entries.slice(maxFiles).map(([file]) => file), modes };
+}
+
+// Paths git itself calls binary (numstat "-\t-") between the merge base and one ref. Commit-to-commit, one call.
+async function binaryPaths(run, root, mergeBase, sha, timeout) {
+  const res = await run(root, ['diff', '--numstat', '-z', '--no-renames', mergeBase, sha], { timeout });
+  if (res.code !== 0) throw new Error(`git diff --numstat exited ${res.code}`);
+  const binary = new Set();
+  for (const entry of res.stdout.split('\0')) {
+    if (entry.startsWith('-\t-\t')) binary.add(entry.slice(4));
+  }
+  return binary;
 }
 
 // merge-tree --write-tree with objects going to a temp dir. Returns { unsupported } on exit 129.
@@ -241,6 +256,7 @@ async function comparePair(run, root, st, ref, i, j) {
       a, b, sha: [ref[i].sha, ref[j].sha], mergeBase, shared, skipped, merged,
       conflicts: merged.ran ? merged.conflicts : null,
       statusA: new Map(sideA.kept), statusB: new Map(sideB.kept),
+      modesA: sideA.modes, modesB: sideB.modes,
     },
   };
 }
@@ -264,7 +280,8 @@ async function readBlobSymbols(run, root, st, rev, file) {
   if (tree.code !== 0) return fail('read_failed');
   const mode = /^(\d{6}) /.exec(tree.stdout)?.[1];
   if (!mode) return fail('read_failed');
-  if (mode === '120000' || mode === '160000') return fail('not_regular');
+  if (mode === '120000') return fail('not_regular');
+  if (mode === '160000') return fail('submodule');
   if (deadlinePassed()) return fail('deadline');
   const size = await run(root, ['cat-file', '-s', `${rev}:${file}`], { timeout });
   if (size.code !== 0) return fail('read_failed');
@@ -279,10 +296,37 @@ async function readBlobSymbols(run, root, st, rev, file) {
   return { status: 'ok', symbols: parsed.symbols };
 }
 
+// Binary shared files, from git's numstat on each ref against the merge base. status is 'ok', 'read_failed' (a git
+// call failed) or 'deadline'. Binary is checked before the extension, so a binary file of any type is reported as such.
+async function classifyShared(run, root, st, w) {
+  const binary = new Set();
+  let status = 'ok';
+  for (const sha of w.sha) {
+    if (Date.now() >= st.deadline) return { binary, status: 'deadline' };
+    const timeout = Math.min(GIT_TIMEOUT_MS, Math.max(1000, st.deadline - Date.now()));
+    try {
+      for (const file of await binaryPaths(run, root, w.mergeBase, sha, timeout)) binary.add(file);
+    } catch {
+      status = 'read_failed';
+    }
+  }
+  return { binary, status };
+}
+
 async function symbolPass(run, root, st, w) {
   const findings = []; const notCompared = [];
+  const cls = await classifyShared(run, root, st, w);
+  // A gitlink on either ref or the merge base. Both sides carry the base mode for a file both sides changed.
+  const isSubmodule = (file) => [w.modesA.get(file), w.modesB.get(file)]
+    .some((m) => m && (m[0] === '160000' || m[1] === '160000'));
   for (const file of w.shared) {
-    if (!symbolLanguage(file)) { notCompared.push({ file, reason: 'unsupported_language' }); continue; }
+    if (isSubmodule(file)) { notCompared.push({ file, reason: 'submodule' }); continue; }
+    if (cls.binary.has(file)) { notCompared.push({ file, reason: 'binary' }); continue; }
+    if (!symbolLanguage(file)) {
+      notCompared.push({ file, reason: cls.status === 'deadline' ? 'deadline' : 'unsupported_language' });
+      continue;
+    }
+    if (cls.status !== 'ok') { notCompared.push({ file, reason: cls.status }); continue; }
     const base = await loadSymbols(run, root, st, w.mergeBase, file, w.statusA.get(file) === 'A' || w.statusB.get(file) === 'A');
     const a = await loadSymbols(run, root, st, w.sha[0], file, w.statusA.get(file) === 'D');
     const b = await loadSymbols(run, root, st, w.sha[1], file, w.statusB.get(file) === 'D');
