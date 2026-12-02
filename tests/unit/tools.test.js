@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { runTool } from '../../src/mcp.js';
+import { buildTools } from '../../src/tools.js';
 import { Store } from '../../src/store.js';
 import { Llm } from '../../src/llm.js';
 
@@ -18,6 +19,18 @@ function makeCtx(nodes = 10) {
   return { ctx: { db, store, llm: new Llm(store), cfg: {}, tenant: { user_id: 'u1' } }, calls, dir };
 }
 const PHRASE = 'yes, delete my repo';
+
+test('check_changes public description mentions the separate linked-note section', () => {
+  const tool = buildTools().find(({ name }) => name === 'check_changes');
+  assert.match(tool.description, /separate linked authored notes section/);
+});
+
+test('get_note accepts callable public authored IDs through the 500-unit boundary', async () => {
+  const { ctx } = makeCtx();
+  for (const id of ['note:ordinary', 'note:repo:reserved', 'note:legacy:reserved', 'note:note:reserved', `note:${'x'.repeat(495)}`]) {
+    await assert.rejects(runTool(ctx, 'get_note', { project: 'p', id }), (e) => e.status === 404);
+  }
+});
 
 test('erd connections: save hides password, test reports counts, delete removes', async () => {
   const { ctx, dir } = makeCtx();

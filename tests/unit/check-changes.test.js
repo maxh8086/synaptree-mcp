@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 import { execFile, execFileSync } from 'node:child_process';
 import { checkChanges } from '../../src/check-changes.js';
 import { renderChangeCheck } from '../../src/compact.js';
+import { callTool } from '../../src/mcp.js';
 import { runCompletionGate, snapshot as realSnapshot } from '../../src/scan-gate.js';
 import { git as realGit } from '../../src/git.js';
 import { REFS_VERSION } from '../../src/constants.js';
@@ -376,6 +377,30 @@ test('reports exact historical symbol matches in linked_notes', async (t) => {
     : run(cy, params);
   const out = await checkChanges(ctx, { project: 'p' }, refreshOk);
   assert.deepEqual(out.linked_notes, { status: 'complete', reasons: [], items: [{ id: 'note:n42', title: 'Retry policy', matches: [{ file_path: 'src/a.js', qualified_name, change: 'changed' }], more_matches: 0 }], omitted: 0 });
+  assert.ok(renderChangeCheck(out).endsWith(`linked authored notes 1\nnote "note:n42" "Retry policy"\n  "src/a.js" ${JSON.stringify(qualified_name)} "changed"`));
+  const compact = await callTool(ctx, 'check_changes', { project: 'p' });
+  assert.match(compact.content[0].text, /linked authored notes 1\nnote "note:n42" "Retry policy"/);
+  const json = await callTool(ctx, 'check_changes', { project: 'p', format: 'json' });
+  assert.deepEqual(JSON.parse(json.content[0].text).linked_notes, out.linked_notes);
+});
+
+test('linked note public IDs include reserved prefixes and reject IDs over 500 UTF-16 units', async (t) => {
+  const before = 'export function f() { return 1; }\n';
+  const { root, base } = await repo(t, { 'src/a.js': before });
+  await write(root, { 'src/a.js': 'export function f() { return 2; }\n' });
+  const extracted = await extractSource('src/a.js', before);
+  const qualified_name = buildFile('p', 'src/a.js', extracted, { lang: langForFile('src/a.js')?.id ?? '', source: before }).nodes.find((n) => n.name === 'f').qualified_name;
+  const notes = [
+    ...['repo:stored', 'legacy:stored', 'note:stored'].map((id) => ({ note_id: id, title: id, links_json: JSON.stringify([{ type: 'symbol', file_path: 'src/a.js', qualified_name }]) })),
+    { note_id: 'x'.repeat(495), title: 'boundary', links_json: JSON.stringify([{ type: 'symbol', file_path: 'src/a.js', qualified_name }]) },
+    { note_id: 'x'.repeat(496), title: 'too long', links_json: JSON.stringify([{ type: 'symbol', file_path: 'src/a.js', qualified_name }]) },
+    { note_id: '😀'.repeat(248), title: 'UTF-16 too long', links_json: JSON.stringify([{ type: 'symbol', file_path: 'src/a.js', qualified_name }]) },
+  ];
+  const { ctx } = linkedCtx(root, { baseline: base, notes });
+  const out = await checkChanges(ctx, { project: 'p' }, refreshOk);
+  assert.deepEqual(out.linked_notes.items.map((n) => n.id), ['note:legacy:stored', 'note:note:stored', 'note:repo:stored', `note:${'x'.repeat(495)}`]);
+  assert.equal(out.linked_notes.items.at(-1).id.length, 500);
+  assert.deepEqual(out.linked_notes.reasons, ['note_rows_skipped']);
 });
 
 // ---- Linked authored notes: comparison coverage and exact matches (task 3) ----

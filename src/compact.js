@@ -186,6 +186,7 @@ export function renderLocate(o) {
 
 // check_changes: header, notes, then findings (already ordered) cut at max_findings.
 const sha7 = (sha) => (sha ? sha.slice(0, 7) : 'none');
+const quoteOutput = (value) => JSON.stringify(String(value)).replace(/[\u007f-\u009f\u2028\u2029]/g, (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`);
 
 export function renderChangeCheck(o) {
   const head = `base ${o.base ?? 'unknown'}, ${o.files ?? 'unknown'} files changed, ${o.clean ? 'clean' : `${o.blocking} blocking`}`;
@@ -196,6 +197,20 @@ export function renderChangeCheck(o) {
   const shown = o.items.slice(0, o.max_findings);
   for (const i of shown) lines.push([i.severity, i.rule, i.where, i.message].filter(Boolean).join(' ') + (i.call_trust ? ` [${i.call_trust}]` : ''));
   if (o.items.length > shown.length) lines.push(`# +${o.items.length - shown.length} more, raise max_findings`);
+  const linked = o.linked_notes;
+  if (linked && (linked.items?.length || linked.status !== 'complete')) {
+    const shownNotes = (linked.items ?? []).slice(0, 10);
+    lines.push(`linked authored notes ${shownNotes.length}`);
+    for (const note of shownNotes) {
+      lines.push(`note ${quoteOutput(note.id)} ${quoteOutput(note.title)}`);
+      for (const match of (note.matches ?? []).slice(0, 3)) {
+        lines.push(`  ${quoteOutput(match.file_path)} ${quoteOutput(match.qualified_name)} ${quoteOutput(match.change)}`);
+      }
+      if (note.more_matches) lines.push(`  # +${note.more_matches} more matches`);
+    }
+    if (linked.omitted) lines.push(`# +${linked.omitted} more notes`);
+    if (linked.status !== 'complete') lines.push(`# linked notes ${linked.status} (${(linked.reasons ?? []).join(', ')})`);
+  }
   return lines.join('\n');
 }
 

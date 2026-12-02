@@ -33,6 +33,7 @@
 
 #### Change and overlap checks
 
+- `check_changes` lists active authored notes linked to symbols that were changed or removed, in a separate `linked_notes` section (compact and JSON). Existing findings and `clean` are unaffected. Symbols sharing a name in one file are not matched, and gaps are reported as `incomplete` or `unavailable`.
 - `check_changes` accepts an optional `head` (must be the checked-out commit) and reports the compared base, head and index SHAs, a dirty-tree flag, a per-site caller trust and provenance, and a `summary` for PR review. A stale index forces `clean` to false.
 - `check_overlap` (read-only) reports, for 2 to 4 local refs in one checkout, each pair's merge base, stacking, textual conflicts from `git merge-tree` (high risk), shared files and shared sensitive paths (medium), with `unknown` whenever a check did not run or a file was skipped. Evidence is textual and file-level only; it never reports a pair as safe. Writes go to a temp object directory that is removed afterwards.
 - `check_overlap` lists renames per ref as notes (`# <ref>: renamed <old> -> <new>`, at most 5 then a count). The comparison still treats a rename as delete plus add, so shared files do not follow renames. A failed rename check adds a `renames not detected` note and does not change risk.

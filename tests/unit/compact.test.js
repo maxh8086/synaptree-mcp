@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { cell, tsv, renderQueryGraph, renderSearchGraph, renderTrace, renderSearchCode, renderSnippet, renderChanges } from '../../src/compact.js';
+import { cell, tsv, renderQueryGraph, renderSearchGraph, renderTrace, renderSearchCode, renderSnippet, renderChanges, renderChangeCheck } from '../../src/compact.js';
 
 test('cell: null and undefined become empty string', () => {
   assert.equal(cell(null), '');
@@ -186,4 +186,33 @@ test('renderChanges: stale appends warning line', () => {
 
 test('renderChanges: missing arrays default to empty', () => {
   assert.equal(renderChanges({ clean: false }), '');
+});
+
+const changeCheck = (linked_notes, overrides = {}) => ({
+  base: 'main', files: 1, clean: false, blocking: 0,
+  base_sha: '123456789', head_sha: 'abcdefghi', index_sha: '987654321',
+  summary: { files: { A: 0, M: 1, D: 0 }, symbols_changed: 1, symbols_removed: 0, callers: 0, callers_by_trust: { trusted: 0 } },
+  notes: [], items: [], max_findings: 1, linked_notes, ...overrides,
+});
+
+test('renderChangeCheck appends linked notes after the unchanged legacy prefix and overflow', () => {
+  const first =
+    { id: 'note:n1', title: 'A"\u0085\u2028B', matches: [
+      { file_path: 'src/a.js', qualified_name: 'p.a', change: 'changed' },
+      { file_path: 'src/b.js', qualified_name: 'p.b', change: 'removed' },
+      { file_path: 'src/c.js', qualified_name: 'p.c', change: 'changed' },
+      { file_path: 'src/d.js', qualified_name: 'p.d', change: 'removed' },
+    ], more_matches: 1 };
+  const notes = [first, ...Array.from({ length: 10 }, (_, i) => ({ id: `note:n${i + 2}`, title: `N${i + 2}`, matches: [], more_matches: 0 }))];
+  const out = renderChangeCheck(changeCheck({ status: 'incomplete', reasons: ['files_not_compared', 'note_scan_capped'], omitted: 1, items: notes }, { items: [{ severity: 'WARNING', rule: 'r', where: 'w', message: 'm' }, { severity: 'ERROR', rule: 'x', where: 'y', message: 'z' }], max_findings: 1 }));
+  const legacy = 'base main, 1 files changed, 0 blocking\nbase 1234567 head abcdefg index 9876543 | A0 M1 D0 | changed 1 removed 0 callers 0 (trusted 0)\nWARNING r w m\n# +1 more, raise max_findings';
+  const escapedTitle = JSON.stringify(first.title).replace(/[\u007f-\u009f\u2028\u2029]/g, (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`);
+  const prefix = `${legacy}\nlinked authored notes 10\nnote "note:n1" ${escapedTitle}\n  "src/a.js" "p.a" "changed"\n  "src/b.js" "p.b" "removed"\n  "src/c.js" "p.c" "changed"\n  # +1 more matches`;
+  assert.equal(out.slice(0, prefix.length), prefix);
+  assert.ok(out.endsWith('note "note:n9" "N9"\nnote "note:n10" "N10"\n# +1 more notes\n# linked notes incomplete (files_not_compared, note_scan_capped)'));
+});
+
+test('renderChangeCheck omits complete empty notes and prints exceptional empty state', () => {
+  assert.equal(renderChangeCheck(changeCheck({ status: 'complete', reasons: [], items: [], omitted: 0 })), 'base main, 1 files changed, 0 blocking\nbase 1234567 head abcdefg index 9876543 | A0 M1 D0 | changed 1 removed 0 callers 0 (trusted 0)');
+  assert.equal(renderChangeCheck(changeCheck({ status: 'unavailable', reasons: ['no_base', 'note_read_failed'], items: [], omitted: 0 })), 'base main, 1 files changed, 0 blocking\nbase 1234567 head abcdefg index 9876543 | A0 M1 D0 | changed 1 removed 0 callers 0 (trusted 0)\nlinked authored notes 0\n# linked notes unavailable (no_base, note_read_failed)');
 });
