@@ -373,6 +373,7 @@ function finishPair(w, sym, imp) {
   else if (merged.legacy) { risk = 'unknown'; reason = 'legacy_unverified'; }
   else if (skipped) { risk = 'unknown'; reason = 'files_skipped'; }
   else if (notCompared.some((e) => UNCOMPARED_UNKNOWN.has(e.reason))) { risk = 'unknown'; reason = 'symbols_not_compared'; }
+  else if (!imp.complete) { risk = 'unknown'; reason = 'imports_not_checked'; }
   else if (sharedSymbols.length) { risk = 'medium'; reason = 'symbol_both_changed'; }
   else if (removedImports.length) { risk = 'medium'; reason = 'imports_removed_symbol'; }
   else if (shared.some(isSensitive)) { risk = 'medium'; reason = 'sensitive_path'; }
@@ -444,7 +445,7 @@ export async function checkOverlap(ctx, { project, refs, max_findings = 20 }, op
   if (pairs.some((p) => p.risk_reason === 'deadline')) st.notes.push('# total deadline reached: pairs not compared are unknown');
   if (pairs.some((p) => p.symbols_not_compared?.some((e) => e.reason === 'deadline'))) st.notes.push('# total deadline reached: symbols not compared are unknown');
   if (stage.some((s) => s.imp)) st.notes.push('# import order: only named imports and re-exports of relative paths count; export *, default, namespace, require, dynamic import and bare specifiers do not');
-  if (pairs.some((p) => p.order_hint_status === 'incomplete')) st.notes.push('# import order: a changed file could not be read or parsed, or the deadline passed; those pairs have no order hint');
+  if (stage.some((s) => s.imp && !s.imp.complete)) st.notes.push('# import order: a changed file could not be read or parsed, or the deadline passed; those pairs have no order hint and are unknown');
   st.notes.push(...renameNotes(st.renames));
 
   items.sort((x, y) => (SEVERITY_RANK[x.severity] ?? 3) - (SEVERITY_RANK[y.severity] ?? 3)

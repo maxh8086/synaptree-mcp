@@ -216,6 +216,7 @@ export function renderOverlapCheck(o) {
     if (p.order_hint) lines.push(`order: ${p.order_hint.first} before ${p.order_hint.then} (${p.order_hint.reason})`);
     else if (p.order_hint_status === 'cycle') lines.push('order: cycle, no hint (imports go both ways)');
     else if (p.order_hint_status === 'incomplete') lines.push('order: incomplete, no hint (a changed file was not read or parsed, or the deadline passed)');
+    else if (p.order_hint_status === 'removed_import') lines.push('order: no hint (an import uses an export that a ref removed)');
   }
   lines.push(...(o.notes ?? []));
   for (const i of o.items) lines.push([i.severity, i.rule, i.where, i.message].filter(Boolean).join(' '));
