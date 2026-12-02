@@ -6,6 +6,7 @@ import path from 'node:path';
 import { HttpError, meta } from './refresh.js';
 import { gitRaw } from './git.js';
 import { diffSymbols, symbolLanguage, symbolsOf } from './symbol-diff.js';
+import { createImportOrder } from './overlap-import-order.js';
 
 export const OVERLAP_SCOPE = 'textual, file and symbol evidence; not semantic, build or test';
 const DEFAULT_MAX_FILES = 200;
@@ -17,7 +18,7 @@ const MAX_BLOB_BYTES = 1_000_000;
 const SEVERITY_RANK = { ERROR: 0, WARNING: 1, INFO: 2 };
 // Worst first. unknown outranks medium and low, but not high.
 const RISK_RANK = { high: 0, unknown: 1, medium: 2, low: 3 };
-const LEVELS = ['textual_conflict', 'stacked', 'symbol_both_changed', 'shared_file', 'none'];
+const LEVELS = ['textual_conflict', 'stacked', 'symbol_both_changed', 'imports_removed_symbol', 'shared_file', 'none'];
 // Symbol reasons that mean an allowlisted file was not compared, so the pair is unknown.
 const UNCOMPARED_UNKNOWN = new Set(['read_failed', 'parse_failed', 'too_large', 'deadline']);
 const SENSITIVE = [
@@ -293,7 +294,7 @@ async function symbolPass(run, root, st, w) {
 }
 
 // Builds the pair record, its items, level and risk once the symbol pass has run for it.
-function finishPair(w, sym) {
+function finishPair(w, sym, imp) {
   const { a, b, mergeBase, shared, skipped, conflicts, merged } = w;
   const items = [];
   for (const file of conflicts ?? []) {
@@ -310,11 +311,16 @@ function finishPair(w, sym) {
   for (const f of sharedSymbols) {
     items.push({ severity: 'WARNING', rule: 'symbol_both_changed', where: f.file, message: `both branches changed ${f.symbol} (${f.a} / ${f.b})`, refs: [a, b] });
   }
+  const removedImports = imp.removed;
+  for (const r of removedImports) {
+    items.push({ severity: 'WARNING', rule: 'imports_removed_symbol', where: r.imported_by, message: `${r.imported_by} imports ${r.symbol} from ${r.file}, which ${r.removed_by} removed`, refs: [a, b] });
+  }
   const notCompared = sym.notCompared;
 
   let level = 'none';
   if (conflicts?.length) level = 'textual_conflict';
   else if (sharedSymbols.length) level = 'symbol_both_changed';
+  else if (removedImports.length) level = 'imports_removed_symbol';
   else if (shared.length) level = 'shared_file';
 
   let risk; let reason;
@@ -324,6 +330,7 @@ function finishPair(w, sym) {
   else if (skipped) { risk = 'unknown'; reason = 'files_skipped'; }
   else if (notCompared.some((e) => UNCOMPARED_UNKNOWN.has(e.reason))) { risk = 'unknown'; reason = 'symbols_not_compared'; }
   else if (sharedSymbols.length) { risk = 'medium'; reason = 'symbol_both_changed'; }
+  else if (removedImports.length) { risk = 'medium'; reason = 'imports_removed_symbol'; }
   else if (shared.some(isSensitive)) { risk = 'medium'; reason = 'sensitive_path'; }
   else if (shared.length) { risk = 'low'; reason = 'shared_file'; }
   else { risk = 'low'; reason = 'no_shared_file'; }
@@ -332,6 +339,7 @@ function finishPair(w, sym) {
     pair: {
       merge_base: mergeBase, level, risk, risk_reason: reason, stacked: false, textual_conflicts: conflicts, shared_files: shared,
       shared_symbols: sharedSymbols, shared_symbols_truncated: sym.findings.length > SYMBOL_CAP, symbols_not_compared: notCompared,
+      imports_removed_symbols: removedImports,
     },
     items,
   };
@@ -374,21 +382,25 @@ export async function checkOverlap(ctx, { project, refs, max_findings = 20 }, op
     if (s.work && s.work.shared.length > 0) s.sym = await symbolPass(run, root, st, s.work);
     else if (s.work) s.sym = { findings: [], notCompared: [] };
   }
+  const importOrder = createImportOrder({ run, root, deadline: st.deadline, maxBlobBytes: MAX_BLOB_BYTES, gitTimeoutMs: GIT_TIMEOUT_MS });
+  for (const s of stage) if (s.work) s.imp = await importOrder.pass(s.work);
   if (stage.some((s) => s.work && s.work.shared.length > 0)) st.notes.push('# code outside symbols (imports, top-level statements, constants) is not compared');
 
   const pairs = []; const items = [];
   for (const s of stage) {
-    const done = s.work ? finishPair(s.work, s.sym) : { pair: { ...s.pair, shared_symbols: null, shared_symbols_truncated: false, symbols_not_compared: null }, items: s.items };
+    const done = s.work ? finishPair(s.work, s.sym, s.imp) : { pair: { ...s.pair, shared_symbols: null, shared_symbols_truncated: false, symbols_not_compared: null, imports_removed_symbols: null }, items: s.items };
     const pair = done.pair;
     pairs.push({
       a: s.a, b: s.b, ...pair,
-      order_hint: s.order ? { first: s.order.first, then: s.order.then, reason: 'stacked' } : null,
-      order_hint_status: s.order ? 'from_stacking' : (s.work ? 'no_evidence' : 'not_computed'),
+      order_hint: s.order ? { first: s.order.first, then: s.order.then, reason: 'stacked' } : (s.imp?.hint ?? null),
+      order_hint_status: s.order ? 'from_stacking' : (s.imp ? s.imp.status : 'not_computed'),
     });
     items.push(...done.items);
   }
   if (pairs.some((p) => p.risk_reason === 'deadline')) st.notes.push('# total deadline reached: pairs not compared are unknown');
   if (pairs.some((p) => p.symbols_not_compared?.some((e) => e.reason === 'deadline'))) st.notes.push('# total deadline reached: symbols not compared are unknown');
+  if (stage.some((s) => s.imp)) st.notes.push('# import order: only named imports and re-exports of relative paths count; export *, default, namespace, require, dynamic import and bare specifiers do not');
+  if (pairs.some((p) => p.order_hint_status === 'incomplete')) st.notes.push('# import order: a changed file could not be read or parsed, or the deadline passed; those pairs have no order hint');
   st.notes.push(...renameNotes(st.renames));
 
   items.sort((x, y) => (SEVERITY_RANK[x.severity] ?? 3) - (SEVERITY_RANK[y.severity] ?? 3)
