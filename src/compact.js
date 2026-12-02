@@ -217,6 +217,8 @@ export function renderOverlapCheck(o) {
     else if (p.order_hint_status === 'cycle') lines.push('order: cycle, no hint (imports go both ways)');
     else if (p.order_hint_status === 'incomplete') lines.push('order: incomplete, no hint (a changed file was not read or parsed, or the deadline passed)');
     else if (p.order_hint_status === 'removed_import') lines.push('order: no hint (an import uses an export that a ref removed)');
+    if (p.order_hint?.evidence_truncated) lines.push('order evidence: more not listed (cap 100 per pair)');
+    if (p.imports_removed_symbols_truncated) lines.push('imports of removed symbols: more not listed (cap 100 per pair)');
   }
   lines.push(...(o.notes ?? []));
   for (const i of o.items) lines.push([i.severity, i.rule, i.where, i.message].filter(Boolean).join(' '));

@@ -1,9 +1,10 @@
 // check_overlap import-based order hints (addendum 2026-12-02). Reads blobs and parses them in memory only; writes nothing.
 // Evidence is a named import or a named re-export that resolves, through resolveSpec, to a module one ref changed.
-// Reads: one `git ls-tree -r -l -z` per commit (file set, modes and sizes), then at most one `git cat-file blob` per
-// file, cached by commit and path. Importers are read first; an export target is read only when a named import reaches it.
+// Reads come from the per-call commit reader (commit-objects.js): one listing per commit and at most one blob read per
+// file, shared with the symbol pass. Importers are read first; an export target is read only when a named import reaches it.
 import { AST_FILE, extractAst, resolveSpec } from './ast.js';
 
+export const ORDER_EVIDENCE_CAP = 100;
 const EMPTY_MOD = Object.freeze({ imports: [], exports: [], opaque: false });
 const byCodePoint = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 const isJs = (file) => AST_FILE.test(file);
@@ -22,16 +23,6 @@ function namedUses(mod) {
   return out;
 }
 
-// Lines of `git ls-tree -r -l -z`: "<mode> <type> <sha> <size>\t<path>", size '-' for a submodule. Blobs and gitlinks only.
-function parseListing(stdout) {
-  const files = new Map();
-  for (const record of stdout.split('\0')) {
-    const m = /^(\d{6}) \w+ [0-9a-f]+ +(\S+)\t([\s\S]*)$/.exec(record);
-    if (m) files.set(m[3], { mode: m[1], size: m[2] === '-' ? null : Number(m[2]) });
-  }
-  return files;
-}
-
 const uniqueBy = (list, key) => {
   const seen = new Map();
   for (const x of list) if (!seen.has(key(x))) seen.set(key(x), x);
@@ -39,41 +30,23 @@ const uniqueBy = (list, key) => {
 };
 const sortBy = (list, key) => list.sort((x, y) => byCodePoint(key(x), key(y)));
 
-// ctx: run (the git runner), root, deadline (epoch ms), maxBlobBytes and gitTimeoutMs. One instance per call.
-export function createImportOrder({ run, root, deadline, maxBlobBytes, gitTimeoutMs }) {
-  const listings = new Map();
+// ctx: objects (the per-call commit reader) and deadline (epoch ms). One instance per call.
+export function createImportOrder({ objects, deadline }) {
   const blobs = new Map();
   const late = () => Date.now() >= deadline;
-  const timeout = () => Math.min(gitTimeoutMs, Math.max(1000, deadline - Date.now()));
   const fail = (status) => ({ status, names: new Set(), star: false, mod: null });
   const ABSENT = { status: 'absent', names: new Set(), star: false, mod: EMPTY_MOD };
 
-  // File set, modes and sizes of one commit, from one listing. null when git cannot list it or the deadline passed.
-  async function listingOf(sha) {
-    if (listings.has(sha)) return listings.get(sha);
-    if (late()) return null;
-    const res = await run(root, ['ls-tree', '-r', '-l', '-z', sha], { timeout: timeout() });
-    const list = res.code === 0 ? parseListing(res.stdout) : null;
-    listings.set(sha, list);
-    return list;
-  }
-
   async function readExports(rev, file) {
     if (late()) return fail('deadline');
-    const listing = await listingOf(rev);
-    if (!listing) return fail('read_failed');
-    const entry = listing.get(file);
-    if (!entry) return ABSENT;
-    if (entry.mode === '120000' || entry.mode === '160000') return fail('not_regular');
-    if (entry.size > maxBlobBytes) return fail('too_large');
-    if (late()) return fail('deadline');
-    const blob = await run(root, ['cat-file', 'blob', `${rev}:${file}`], { timeout: timeout() });
-    if (blob.code !== 0) return fail('read_failed');
-    if (blob.stdout.includes('\0')) return fail('binary');
+    const blob = await objects.blobOf(rev, file);
+    if (blob.status === 'missing') return ABSENT;
+    if (blob.status === 'submodule' || blob.status === 'not_regular') return fail('not_regular');
+    if (blob.status !== 'ok') return fail(blob.status);
     if (late()) return fail('deadline');
     let mod;
     try {
-      mod = extractAst(file, blob.stdout).moduleRefs;
+      mod = extractAst(file, blob.text).moduleRefs;
     } catch {
       return fail('parse_failed');
     }
@@ -110,6 +83,8 @@ export function createImportOrder({ run, root, deadline, maxBlobBytes, gitTimeou
       const cycle = added[0].length > 0 && added[1].length > 0;
       const from = added[0].length > 0 ? 0 : added[1].length > 0 ? 1 : -1;
       const removedList = sortBy(uniqueBy(removed, removedKey), removedKey);
+      // Status counts every removal and every piece of evidence; only the listed evidence is capped.
+      const evidence = from >= 0 ? sortBy(uniqueBy(added[from], evidenceKey), evidenceKey) : [];
       let status = 'no_evidence';
       if (cycle) status = 'cycle';
       else if (removedList.length) status = 'removed_import';
@@ -117,13 +92,13 @@ export function createImportOrder({ run, root, deadline, maxBlobBytes, gitTimeou
       else if (from >= 0) status = 'from_import';
       const hint = status === 'from_import' ? {
         first: refs[from], then: refs[1 - from], reason: 'imports_added_export',
-        evidence: sortBy(uniqueBy(added[from], evidenceKey), evidenceKey),
+        evidence: evidence.slice(0, ORDER_EVIDENCE_CAP), evidence_truncated: evidence.length > ORDER_EVIDENCE_CAP,
       } : null;
       return { status, hint, removed: removedList, complete: !flags.incomplete };
     };
 
-    const baseList = await listingOf(w.mergeBase);
-    const lists = [await listingOf(sha[0]), await listingOf(sha[1])];
+    const baseList = await objects.listingOf(w.mergeBase);
+    const lists = [await objects.listingOf(sha[0]), await objects.listingOf(sha[1])];
     if (!baseList || !lists[0] || !lists[1]) {
       flags.incomplete = true;
       return finish([[], []], []);

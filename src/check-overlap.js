@@ -7,6 +7,7 @@ import { HttpError, meta } from './refresh.js';
 import { gitRaw } from './git.js';
 import { diffSymbols, symbolLanguage, symbolsOf } from './symbol-diff.js';
 import { createImportOrder } from './overlap-import-order.js';
+import { createCommitObjects } from './commit-objects.js';
 
 export const OVERLAP_SCOPE = 'textual, file and symbol evidence; not semantic, build or test';
 const DEFAULT_MAX_FILES = 200;
@@ -14,6 +15,7 @@ const DEFAULT_DEADLINE_MS = 60_000;
 const GIT_TIMEOUT_MS = 30_000;
 const RENAME_NOTE_CAP = 5;
 const SYMBOL_CAP = 100;
+const IMPORT_REMOVED_CAP = 100;
 const MAX_BLOB_BYTES = 1_000_000;
 const SEVERITY_RANK = { ERROR: 0, WARNING: 1, INFO: 2 };
 // Worst first. unknown outranks medium and low, but not high.
@@ -262,36 +264,24 @@ async function comparePair(run, root, st, ref, i, j) {
 }
 
 // Symbol pass for one work item. Runs after every stage 1 comparison. Each read and parse checks the deadline.
-async function loadSymbols(run, root, st, rev, file, absent) {
+async function loadSymbols(st, rev, file, absent) {
   if (absent) return { status: 'ok', symbols: [] };
   const key = `${rev}\0${file}`;
   if (st.symbolCache.has(key)) return st.symbolCache.get(key);
   if (Date.now() >= st.deadline) return { status: 'deadline', symbols: [] };
-  const out = await readBlobSymbols(run, root, st, rev, file);
+  const out = await readBlobSymbols(st, rev, file);
   if (out.status !== 'deadline') st.symbolCache.set(key, out);
   return out;
 }
 
-async function readBlobSymbols(run, root, st, rev, file) {
+// Blob status from the commit reader; a path missing from its commit is an unexpected read failure here.
+async function readBlobSymbols(st, rev, file) {
   const fail = (status) => ({ status, symbols: [] });
-  const deadlinePassed = () => Date.now() >= st.deadline;
-  const timeout = Math.min(GIT_TIMEOUT_MS, Math.max(1000, st.deadline - Date.now()));
-  const tree = await run(root, ['ls-tree', '-z', rev, '--', file], { timeout });
-  if (tree.code !== 0) return fail('read_failed');
-  const mode = /^(\d{6}) /.exec(tree.stdout)?.[1];
-  if (!mode) return fail('read_failed');
-  if (mode === '120000') return fail('not_regular');
-  if (mode === '160000') return fail('submodule');
-  if (deadlinePassed()) return fail('deadline');
-  const size = await run(root, ['cat-file', '-s', `${rev}:${file}`], { timeout });
-  if (size.code !== 0) return fail('read_failed');
-  if (Number(size.stdout.trim()) > MAX_BLOB_BYTES) return fail('too_large');
-  if (deadlinePassed()) return fail('deadline');
-  const blob = await run(root, ['cat-file', 'blob', `${rev}:${file}`], { timeout });
-  if (blob.code !== 0) return fail('read_failed');
-  if (blob.stdout.includes('\0')) return fail('binary');
-  if (deadlinePassed()) return fail('deadline');
-  const parsed = await symbolsOf(file, blob.stdout);
+  const blob = await st.objects.blobOf(rev, file);
+  if (blob.status === 'missing') return fail('read_failed');
+  if (blob.status !== 'ok') return fail(blob.status);
+  if (Date.now() >= st.deadline) return fail('deadline');
+  const parsed = await symbolsOf(file, blob.text);
   if (parsed.status !== 'ok') return fail(parsed.status);
   return { status: 'ok', symbols: parsed.symbols };
 }
@@ -327,9 +317,9 @@ async function symbolPass(run, root, st, w) {
       continue;
     }
     if (cls.status !== 'ok') { notCompared.push({ file, reason: cls.status }); continue; }
-    const base = await loadSymbols(run, root, st, w.mergeBase, file, w.statusA.get(file) === 'A' || w.statusB.get(file) === 'A');
-    const a = await loadSymbols(run, root, st, w.sha[0], file, w.statusA.get(file) === 'D');
-    const b = await loadSymbols(run, root, st, w.sha[1], file, w.statusB.get(file) === 'D');
+    const base = await loadSymbols(st, w.mergeBase, file, w.statusA.get(file) === 'A' || w.statusB.get(file) === 'A');
+    const a = await loadSymbols(st, w.sha[0], file, w.statusA.get(file) === 'D');
+    const b = await loadSymbols(st, w.sha[1], file, w.statusB.get(file) === 'D');
     const bad = [base, a, b].find((r) => r.status !== 'ok');
     if (bad) { notCompared.push({ file, reason: bad.status }); continue; }
     for (const f of diffSymbols(base.symbols, a.symbols, b.symbols)) findings.push({ file, symbol: f.symbol, a: f.a, b: f.b });
@@ -355,7 +345,9 @@ function finishPair(w, sym, imp) {
   for (const f of sharedSymbols) {
     items.push({ severity: 'WARNING', rule: 'symbol_both_changed', where: f.file, message: `both branches changed ${f.symbol} (${f.a} / ${f.b})`, refs: [a, b] });
   }
-  const removedImports = imp.removed;
+  // Level, risk and status count every removal; only the listed removals are capped and get items.
+  const removedAll = imp.removed;
+  const removedImports = removedAll.slice(0, IMPORT_REMOVED_CAP);
   for (const r of removedImports) {
     items.push({ severity: 'WARNING', rule: 'imports_removed_symbol', where: r.imported_by, message: `${r.imported_by} imports ${r.symbol} from ${r.file}, which ${r.removed_by} removed`, refs: [a, b] });
   }
@@ -364,7 +356,7 @@ function finishPair(w, sym, imp) {
   let level = 'none';
   if (conflicts?.length) level = 'textual_conflict';
   else if (sharedSymbols.length) level = 'symbol_both_changed';
-  else if (removedImports.length) level = 'imports_removed_symbol';
+  else if (removedAll.length) level = 'imports_removed_symbol';
   else if (shared.length) level = 'shared_file';
 
   let risk; let reason;
@@ -375,7 +367,7 @@ function finishPair(w, sym, imp) {
   else if (notCompared.some((e) => UNCOMPARED_UNKNOWN.has(e.reason))) { risk = 'unknown'; reason = 'symbols_not_compared'; }
   else if (!imp.complete) { risk = 'unknown'; reason = 'imports_not_checked'; }
   else if (sharedSymbols.length) { risk = 'medium'; reason = 'symbol_both_changed'; }
-  else if (removedImports.length) { risk = 'medium'; reason = 'imports_removed_symbol'; }
+  else if (removedAll.length) { risk = 'medium'; reason = 'imports_removed_symbol'; }
   else if (shared.some(isSensitive)) { risk = 'medium'; reason = 'sensitive_path'; }
   else if (shared.length) { risk = 'low'; reason = 'shared_file'; }
   else { risk = 'low'; reason = 'no_shared_file'; }
@@ -385,6 +377,7 @@ function finishPair(w, sym, imp) {
       merge_base: mergeBase, level, risk, risk_reason: reason, stacked: false, textual_conflicts: conflicts, shared_files: shared,
       shared_symbols: sharedSymbols, shared_symbols_truncated: sym.findings.length > SYMBOL_CAP, symbols_not_compared: notCompared,
       imports_removed_symbols: removedImports,
+      imports_removed_symbols_truncated: removedAll.length > IMPORT_REMOVED_CAP,
     },
     items,
   };
@@ -413,6 +406,7 @@ export async function checkOverlap(ctx, { project, refs, max_findings = 20 }, op
     skipped: resolved.map(() => new Map()),
     symbolCache: new Map(),
   };
+  st.objects = createCommitObjects({ run, root, deadline: st.deadline, maxBlobBytes: MAX_BLOB_BYTES, gitTimeoutMs: GIT_TIMEOUT_MS });
 
   // Pass one: every stage 1 comparison, for all pairs.
   const stage = [];
@@ -427,13 +421,13 @@ export async function checkOverlap(ctx, { project, refs, max_findings = 20 }, op
     if (s.work && s.work.shared.length > 0) s.sym = await symbolPass(run, root, st, s.work);
     else if (s.work) s.sym = { findings: [], notCompared: [] };
   }
-  const importOrder = createImportOrder({ run, root, deadline: st.deadline, maxBlobBytes: MAX_BLOB_BYTES, gitTimeoutMs: GIT_TIMEOUT_MS });
+  const importOrder = createImportOrder({ objects: st.objects, deadline: st.deadline });
   for (const s of stage) if (s.work) s.imp = await importOrder.pass(s.work);
   if (stage.some((s) => s.work && s.work.shared.length > 0)) st.notes.push('# code outside symbols (imports, top-level statements, constants) is not compared');
 
   const pairs = []; const items = [];
   for (const s of stage) {
-    const done = s.work ? finishPair(s.work, s.sym, s.imp) : { pair: { ...s.pair, shared_symbols: null, shared_symbols_truncated: false, symbols_not_compared: null, imports_removed_symbols: null }, items: s.items };
+    const done = s.work ? finishPair(s.work, s.sym, s.imp) : { pair: { ...s.pair, shared_symbols: null, shared_symbols_truncated: false, symbols_not_compared: null, imports_removed_symbols: null, imports_removed_symbols_truncated: false }, items: s.items };
     const pair = done.pair;
     pairs.push({
       a: s.a, b: s.b, ...pair,
