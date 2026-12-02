@@ -25,6 +25,7 @@ import { locate, readLines, searchText, TEST_PATH } from './locate.js';
 import { git } from './git.js';
 import { runCompletionGate, utilDirExists } from './scan-gate.js';
 import { checkChanges } from './check-changes.js';
+import { checkOverlap } from './check-overlap.js';
 import { documentScope, documentTokenDigests } from './document.js';
 import { documentSearchResponse, formatDocumentHit, validateDocumentQuery } from './document-search.js';
 import { getAuthoredNote, getAuthoredNoteSequence, importNotes, listAuthoredNotesForProjection, saveNote, searchAuthoredNotePage, setNoteState } from './note-store.js';
@@ -746,6 +747,9 @@ export function buildTools() {
 
   add('check_changes', 'Use after editing. Findings for the changes since a base (default: stored baseline, else HEAD): completion gate reasons and findings, removed symbols still referenced, and callers of changed symbols with their trust. For a PR report, pass base and head (must be the checked-out commit). The reply names the compared SHAs, index freshness and a summary. Read-only.',
     { project, base: z.string().min(1).optional(), head: z.string().min(1).optional(), max_findings: z.number().int().min(1).max(100).default(20) }, checkChanges, C.renderChangeCheck);
+
+  add('check_overlap', 'Read-only. Do 2 to 4 local refs collide? For each pair: a textual conflict (git merge-tree, high risk), shared files, shared sensitive paths (migrations, lockfiles, manifests, config) and whether one is stacked on the other. Evidence is textual and file-level only, not semantic, build or test. Never reports a pair as safe: unknown means not verified. Writes nothing.',
+    { project, refs: z.array(z.string().min(1)).min(2).max(4), max_findings: z.number().int().min(1).max(100).default(20) }, checkOverlap, C.renderOverlapCheck);
 
   add('search_code', 'Regex/literal search over the indexed repository files on disk (read-only).',
     { project, pattern: z.string().min(1), limit: z.number().int().min(1).max(200).optional() },
