@@ -59,6 +59,7 @@ Graph size (nodes / edges)     587 / 1,961     2,054 / 6,268   666 / 1,288
 Tool               Answers                                  How an LLM uses it
 locate             Where is X defined and who calls it?     Simple or qualified name in; code and direct callers out
 check_changes      What did my edits break?                 Project, optional base and head in; findings, SHAs, summary and caller trust out
+check_overlap      Do these branches collide?               2 to 4 refs in; per-pair textual conflicts, shared files, risk and stacking out. Read-only
 search_graph       Where is symbol X defined?               Name or pattern in, TSV of qualified names out
 search_code        Which files mention this text?           Regex in, file:line:text lines out
 search_documents   Find words in Markdown or PDF content    Exact Unicode tokens in; bounded section/page excerpts out (full profile)

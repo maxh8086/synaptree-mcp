@@ -198,3 +198,21 @@ export function renderChangeCheck(o) {
   if (o.items.length > shown.length) lines.push(`# +${o.items.length - shown.length} more, raise max_findings`);
   return lines.join('\n');
 }
+
+// check_overlap: scope line with pair risk counts, one line per pair, notes, then findings (already capped).
+const RISK_ORDER = ['high', 'unknown', 'medium', 'low'];
+export function renderOverlapCheck(o) {
+  const counts = {};
+  for (const p of o.pairs) counts[p.risk] = (counts[p.risk] ?? 0) + 1;
+  const risks = RISK_ORDER.filter((r) => counts[r]).map((r) => `${r} ${counts[r]}`).join(' ') || 'none';
+  const pairWord = o.pairs.length === 1 ? 'pair' : 'pairs';
+  const lines = [`# ${o.scope} | ${o.refs.length} refs, ${o.pairs.length} ${pairWord} | ${risks}`];
+  for (const p of o.pairs) {
+    const mb = p.merge_base ? p.merge_base.slice(0, 7) : 'none';
+    lines.push(`PAIR ${p.a} ${p.b} risk ${p.risk} level ${p.level}${p.stacked ? ' stacked' : ''} merge-base ${mb} (${p.risk_reason})`);
+  }
+  lines.push(...(o.notes ?? []));
+  for (const i of o.items) lines.push([i.severity, i.rule, i.where, i.message].filter(Boolean).join(' '));
+  if (o.omitted) lines.push(`# +${o.omitted} more, raise max_findings`);
+  return lines.join('\n');
+}
