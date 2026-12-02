@@ -3,7 +3,7 @@
 ## Unreleased
 
 ### Added
-- `search_documents` can find text recognised from PNG and JPEG files. Off by default (`SYNAPTREE_IMAGE_OCR=1`); English OCR runs on the local CPU and only during an explicit `index_repository`, never on read-tool refreshes. Image hits have no `line` or `page` and carry `ocr: true`. The OCR packages (`tesseract.js` 7.0.0, `tesseract.js-core` 7.0.0, `@tesseract.js-data/eng` 1.0.0) are optional peer dependencies, and `WITH_OCR=1` bakes them into the Docker image. Recognised text is stored in the graph and can contain secrets; see the README.
+- `search_documents` can find text recognised from PNG and JPEG files. Off by default (`SYNAPTREE_IMAGE_OCR=1`); English OCR runs on the local CPU and only during an explicit `index_repository`, never on read-tool refreshes. Image hits have no `line` or `page` and carry `ocr: true`. The OCR packages (`tesseract.js` 7.0.0, `tesseract.js-core` 7.0.0, `@tesseract.js-data/eng` 1.0.0) are installed separately, and `WITH_OCR=1` bakes them into the Docker image. Recognised text is stored in the graph and can contain secrets; see the README.
 - Semgrep findings now have an opt-in live check (`SYNAPTREE_SEMGREP_CMD` plus `SYNAPTREE_TEST_NEO4J_URI`) that runs `check_changes` with a real Semgrep and no scan stub.
 - Full-profile `search_documents` indexes bounded Markdown sections and local PDF text pages with exact Unicode-token search and tenant/project-scoped excerpts. PDF edits are refreshed through `index_repository`; extraction uses local parser assets and does not perform OCR.
 - Local indexing recognizes Zig and Objective-C through the shared Tree-sitter extractor. Dart is indexed through a vendored, pinned ABI 14 grammar (`grammars/tree-sitter-dart.wasm`, MIT, `tree-sitter-dart-orchard@0.7.1`) because the bundled ABI 15 grammar cannot load on the current runtime. See `docs/language-coverage-baseline.md` for the runtime inventory and the Dart gate.
@@ -54,6 +54,7 @@
 - Graph search, traces and snippets refresh the index before reading. Snippets prefer the file on disk.
 
 ### Fixed
+- The documented OCR install command installed nothing because the packages were declared as optional peer dependencies; the declarations are removed.
 - `check_overlap` legacy `merge-tree` (git before 2.38) now reports a modify/delete conflict when the surviving side differs from the base. A clean delete is still not reported, and the pair stays `unknown`.
 - Scan findings take the rule id from the last `synaptree-` path segment of the Semgrep check id, so a repository folder named `synaptree-*` no longer replaces the rule id.
 

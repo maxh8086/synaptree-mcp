@@ -18,7 +18,7 @@ export const IMAGE_LIMITS = Object.freeze({
   budgetMs: 5 * 60_000,
 });
 
-// Versions are pinned here and in package.json (optional peerDependencies); a different installed version counts as missing.
+// Versions are pinned here, in the Dockerfile and in the README; a different installed version counts as missing.
 export const OCR_PACKAGES = Object.freeze([
   { name: 'tesseract.js', version: '7.0.0', key: 'tesseract' },
   { name: 'tesseract.js-core', version: '7.0.0', key: 'core' },

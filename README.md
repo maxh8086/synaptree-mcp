@@ -135,7 +135,7 @@ Off by default. With `SYNAPTREE_IMAGE_OCR=1`, an explicit `index_repository` rea
 
 **Secrets warning.** Screenshots and diagram exports can contain secrets: tokens, passwords, connection strings and customer data. Recognised text is stored in the graph database. `search_documents` returns it to any client that can call the tool, and `query_graph` can read stored text too. Turn the switch on only for repositories whose images you would allow into the index.
 
-**Install (optional).** The OCR packages are optional peer dependencies, so a normal install adds nothing:
+**Install (optional).** The OCR packages are not listed in `package.json`, so a normal install adds nothing:
 
 ```bash
 npm install --no-save tesseract.js@7.0.0 tesseract.js-core@7.0.0 @tesseract.js-data/eng@1.0.0
