@@ -301,7 +301,7 @@ export function NoteGraph({ project, available, enabled = true, onOpenCodeTrace 
 
   const renderRelation = (edge, direction, index) => {
     if (direction === 'out' && edge.form === 'symbol') {
-      if (edge.status === 'resolved' && edge.symbol) {
+      if (edge.status === 'resolved' && edge.symbol?.canonical_id && edge.target_id === edge.symbol.canonical_id) {
         return (
           <button className="notegraph-rel" key={`symbol-${edge.file_path}-${edge.qualified_name}-${index}`} onClick={() => onOpenCodeTrace?.(edge.symbol)}>
             <span>Open linked code trace</span>

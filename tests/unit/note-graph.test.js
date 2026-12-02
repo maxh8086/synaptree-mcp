@@ -61,6 +61,23 @@ test('detail pages relationships, keeps display text bounded, and marks capped s
   assert.equal(detail.body_truncated,false);
 });
 
+test('only symbol-bearing detail outgoing cursors bind to code-index generation',()=>{
+  const symbol=buildNoteProjection([
+    {id:'authored-s',origin:'authored',title:'Symbols',body:'',links:[{type:'note',id:'authored-t'},{type:'symbol',qualified_name:'p.fn',file_path:'src/a.js'}]},
+    {id:'authored-t',origin:'authored',title:'Target',body:'',links:[]},
+  ]);
+  const first=noteGraphResult(symbol,{project:'p',action:'detail',id:'authored-s',limit:1,code_generation:'ready:1:10'});
+  assert.ok(first.outgoing.next_cursor);
+  assert.equal(noteGraphResult(symbol,{project:'p',action:'detail',id:'authored-s',limit:1,code_generation:'ready:1:10',outgoing_cursor:first.outgoing.next_cursor}).outgoing.items[0].form,'symbol');
+  assert.throws(()=>noteGraphResult(symbol,{project:'p',action:'detail',id:'authored-s',limit:1,code_generation:'ready:1:11',outgoing_cursor:first.outgoing.next_cursor}),e=>e.code==='cursor_expired');
+  const notes=buildNoteProjection([
+    {id:'authored-a',origin:'authored',title:'A',body:'',links:[{type:'note',id:'authored-b'}]},
+    {id:'authored-b',origin:'authored',title:'B',body:'',links:[]},
+  ]);
+  const notePage=noteGraphResult(notes,{project:'p',action:'detail',id:'authored-a',limit:1,code_generation:'ready:1:10'});
+  assert.equal(notePage.outgoing.next_cursor,null);
+});
+
 test('GET note-graph route is read-only, project-scoped, and advertises capability',async(t)=>{
   const ctx={cfg:{token:''},tenant:{user_id:'test'},store:{get:(_key,def)=>def},db:{run:async(query)=>query.includes('AuthoredNoteState')?[{sequence:0}]:[],ping:async()=>true}};
   const server=createApp(ctx).listen(0);t.after(()=>server.close());await once(server,'listening');

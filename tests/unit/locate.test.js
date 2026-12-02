@@ -12,6 +12,7 @@ function fixture({ root, defs = [def], edges = [], count = defs.length, error } 
   const ctx = { tenant: { user_id: 'u' }, store: { get: () => ({ 'u/p': { root } }) }, db: {
     async run(cy, args) {
       assert.ok(refreshed);
+      if (cy.includes('AuthoredNote')) return [];
       assert.equal(args.u, 'u'); assert.equal(args.r, 'p');
       if (cy.includes('CALL_REFERENCE')) return edges;
       if (cy.includes('n.source AS source')) return [{ source: defs.find(n => n.qualified_name === args.q)?.source }];
@@ -39,8 +40,8 @@ test('disk code, merged call lines, uncertain file caller and hidden tests', asy
   await fs.writeFile(path.join(root, 'a.js'), '  pick();  \n');
   const run = fixture({ root, edges: [edge('a.js', 'use', [3, 1], true), edge('a.js', 'use', [2]),
     { ...edge('b.js', 'other', null, true), is_file: true }, edge('tests/x.js', 'check', null)] });
-  assert.equal(await run('pick'), 'main.js:1-2 p.pick\nfunction pick() {\n}\ncallers 2 (+1 in tests)\na.js:1,2,3 use: pick(); [evidence: ambiguous,extracted; call trust: untrusted]\nb.js:4 b.js? [evidence: ambiguous; call trust: untrusted]');
-  assert.match(await run('p.pick', true), /callers 3\n[\s\S]*tests\/x.js:4 check \[evidence: extracted; call trust: untrusted\]$/);
+  assert.equal(await run('pick'), 'main.js:1-2 p.pick\nfunction pick() {\n}\ncallers 2 (+1 in tests)\na.js:1,2,3 use: pick(); [evidence: ambiguous,extracted; call trust: untrusted]\nb.js:4 b.js? [evidence: ambiguous; call trust: untrusted]\nnote backlinks 0');
+  assert.match(await run('p.pick', true), /callers 3\n[\s\S]*tests\/x.js:4 check \[evidence: extracted; call trust: untrusted\]\nnote backlinks 0$/);
 });
 
 test('reports each cut and counts all callers and same-name definitions', async () => {
@@ -88,7 +89,7 @@ test('outside paths use stored code and omit caller text', async t => {
   await fs.writeFile(path.join(dir, 'outside.js'), 'private');
   const file_path = '../outside.js';
   const run = fixture({ root, defs: [{ ...def, file_path }], edges: [edge(file_path, 'use', [1])] });
-  assert.equal(await run('pick'), '../outside.js:1-2 p.pick\nstored\ncallers 1\n../outside.js:1 use [evidence: extracted; call trust: untrusted]');
+  assert.equal(await run('pick'), '../outside.js:1-2 p.pick\nstored\ncallers 1\n../outside.js:1 use [evidence: extracted; call trust: untrusted]\nnote backlinks 0');
 });
 
 test('locate excludes document-only PDF pages before disk or stored-source reads', async () => {
@@ -103,4 +104,23 @@ test('inferred references are labeled separately and do not count as definite ca
   assert.match(reply, /callers 0/);
   assert.match(reply, /inferred candidates 1/);
   assert.match(reply, /regex\.js:2 test\?/);
+});
+
+test('locate returns bounded authored-note backlinks for an exact symbol only', async () => {
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'locate-notes-'));
+  try {
+    const ctx={tenant:{user_id:'u'},store:{get:()=>({'u/p':{root}})},db:{async run(cy,args){
+      if (cy.includes('AuthoredNote')) {
+        assert.equal(args.u,'u');assert.equal(args.p,'p');
+        return [{note_id:'note-a',scan_more:false,oversized:false,links_json:'[{"file_path":"main.js","qualified_name":"p.pick","type":"symbol"}]'}];
+      }
+      if (cy.includes('CALL_REFERENCE')) return [];
+      if (cy.includes('count(')) return [{count:1}];
+      if (cy.includes('n.source AS source')) return [{source:'function pick() {}'}];
+      return [{n:{qualified_name:'p.pick',name:'pick',file_path:'main.js',start_line:1,end_line:1,signature:'function pick()'}}];
+    }}};
+    const result=await locate(ctx,{project:'p',symbol:'pick'},async()=>({}));
+    assert.deepEqual(result.note_backlinks,{items:[{id:'note-a'}],has_more:false,partial:false});
+    const rendered=renderLocate(result);assert.match(rendered,/note backlinks 1\nnote:note-a/);
+  } finally { await fs.rm(root,{recursive:true,force:true}); }
 });
