@@ -42,6 +42,85 @@ function parse(relPath, source) {
     plugins
   });
 }
+// Module-level export surface for check_overlap, computed on first access through the non-enumerable moduleRefs getter
+// of extractAst, so the code graph path does no extra work and its output is unchanged. Only top-level statements count:
+// an export inside a namespace or declare module is not a module export. opaque is set for any export whose names are
+// not all recorded: a destructuring export, a spread, method or computed key in module.exports, a non-literal
+// module.exports, export =, or an unbound exports or module used in a form not modelled here. A bound exports or
+// module is a local variable and is ignored.
+function moduleSurface(ast, source) {
+  const imports = [];
+  const exports = [];
+  let opaque = false;
+  for (const stmt of ast.program.body) {
+    if (stmt.type === 'ImportDeclaration') {
+      imports.push({
+        spec: stmt.source.value,
+        bindings: stmt.specifiers.map(s => ({
+          local: s.local.name,
+          imported: s.type === 'ImportDefaultSpecifier' ? 'default' : s.type === 'ImportNamespaceSpecifier' ? '*' : nameOf(s.imported)
+        }))
+      });
+    } else if (stmt.type === 'ExportNamedDeclaration') {
+      const spec = stmt.source?.value || null;
+      for (const s of stmt.specifiers) exports.push({
+        exported: nameOf(s.exported),
+        local: s.type === 'ExportNamespaceSpecifier' ? null : nameOf(s.local),
+        spec
+      });
+      const d = stmt.declaration;
+      if (d?.type === 'VariableDeclaration') {
+        for (const x of d.declarations) {
+          if (x.id.type === 'Identifier') exports.push({ exported: x.id.name, local: x.id.name, spec: null });
+          else opaque = true;
+        }
+      } else if (d?.id?.name) exports.push({ exported: d.id.name, local: d.id.name, spec: null });
+    } else if (stmt.type === 'ExportDefaultDeclaration') {
+      exports.push({ exported: 'default', local: stmt.declaration.id?.name ?? null, spec: null });
+    } else if (stmt.type === 'ExportAllDeclaration') {
+      exports.push({ exported: '*', local: null, spec: stmt.source.value });
+    } else if (stmt.type === 'TSExportAssignment' || (stmt.type === 'TSImportEqualsDeclaration' && stmt.isExport)) {
+      opaque = true;
+    }
+  }
+  const propName = m => (!m.computed ? m.property.name : m.property.type === 'StringLiteral' ? m.property.value : null);
+  const unbound = (p, node, name) => node?.type === 'Identifier' && node.name === name && !p.scope.getBinding(name);
+  const exportsObject = (p, node) => unbound(p, node, 'exports')
+    || (node?.type === 'MemberExpression' && unbound(p, node.object, 'module') && propName(node) === 'exports');
+  traverse(ast, {
+    AssignmentExpression(p) {
+      const l = p.node.left;
+      const right = unwrap(p.node.right);
+      if (l.type === 'MemberExpression' && exportsObject(p, l.object)) {
+        const name = propName(l);
+        if (name === null) opaque = true;
+        else exports.push({ exported: name, local: right?.type === 'Identifier' ? right.name : name, spec: null });
+      } else if (l.type === 'MemberExpression' && unbound(p, l.object, 'module') && propName(l) === 'exports') {
+        if (right?.type !== 'ObjectExpression') opaque = true;
+        else for (const prop of right.properties) {
+          const key = prop.key;
+          if (prop.type === 'ObjectProperty' && !prop.computed && (key?.type === 'Identifier' || key?.type === 'StringLiteral')) {
+            const value = unwrap(prop.value);
+            exports.push({ exported: nameOf(key), local: value?.type === 'Identifier' ? value.name : nameOf(key), spec: null });
+          } else opaque = true;
+        }
+      }
+    },
+    ReferencedIdentifier(p) {
+      const name = p.node.name;
+      if ((name !== 'exports' && name !== 'module') || p.scope.getBinding(name)) return;
+      if (name === 'exports' && p.parentPath.isAssignmentExpression({ left: p.node })) return;
+      if (p.parentPath.isMemberExpression({ object: p.node })) return;
+      opaque = true;
+    },
+    MemberExpression(p) {
+      if (!unbound(p, p.node.object, 'module') || propName(p.node) !== 'exports') return;
+      if (p.parentPath.isMemberExpression({ object: p.node }) || p.parentPath.isAssignmentExpression({ left: p.node })) return;
+      opaque = true;
+    }
+  });
+  return { imports, exports, opaque };
+}
 export function extractAst(relPath, source) {
   relPath = norm(relPath);
   const ast = parse(relPath, source);
@@ -362,11 +441,14 @@ export function extractAst(relPath, source) {
     }
   });
   nodes.push(...decls.values());
-  return {
+  const out = {
     file_path: relPath,
     nodes,
     refs
   };
+  let surface = null;
+  Object.defineProperty(out, 'moduleRefs', { enumerable: false, get: () => (surface ??= moduleSurface(ast, source)) });
+  return out;
 }
 const isRequireNode = n => n?.type === 'CallExpression' && n.callee.type === 'Identifier' && n.callee.name === 'require' && n.arguments[0]?.type === 'StringLiteral';
 export function specCandidates(fromFile, spec) {
