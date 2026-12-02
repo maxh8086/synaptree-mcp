@@ -813,7 +813,7 @@ export function buildTools() {
           WITH target, count(DISTINCT caller.qualified_name) AS callers
           RETURN target.qualified_name AS qualified_name, target.name AS name, target.file_path AS file,
                  target.start_line AS line, callers AS count
-          ORDER BY count DESC, qualified_name ASC LIMIT $hotspotLimit`,
+          ORDER BY count DESC, qualified_name ASC LIMIT toInteger($hotspotLimit)`,
         { ...p, testPath: TEST_PATH, hotspotLimit: 10 });
         const fanOut = await ctx.db.run(`
           MATCH (caller:${ROOT_LABEL} {user_id:$u, repo_name:$r})-[e:CALLS]->(callee:${ROOT_LABEL} {user_id:$u, repo_name:$r})
@@ -822,7 +822,7 @@ export function buildTools() {
           WITH caller, count(DISTINCT callee.qualified_name) AS callees
           RETURN caller.qualified_name AS qualified_name, caller.name AS name, caller.file_path AS file,
                  caller.start_line AS line, callees AS count
-          ORDER BY count DESC, qualified_name ASC LIMIT $hotspotLimit`,
+          ORDER BY count DESC, qualified_name ASC LIMIT toInteger($hotspotLimit)`,
         { ...p, testPath: TEST_PATH, hotspotLimit: 10 });
         const hotspots = [
           ...fanIn.map((row) => ({ ...row, direction: 'in', callers: row.count })),
