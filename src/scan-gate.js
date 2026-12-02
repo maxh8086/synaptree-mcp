@@ -90,7 +90,7 @@ async function runSemgrep(root, files) {
     if (!Array.isArray(result.results) || !Array.isArray(result.errors) || !Array.isArray(result.paths?.scanned)) throw new Error('Semgrep output is incomplete');
     if (result.errors.length) throw new Error('Semgrep reported errors');
     for (const file of result.paths.scanned) scanned.add(normalizeScanPath(file));
-    findings.push(...result.results.map((r) => ({ rule:String(r.check_id).split(/[/.]/).find((part) => part.startsWith('synaptree-')) ?? r.check_id, path:normalizeScanPath(r.path), line:r.start?.line ?? 1, severity:r.extra?.severity ?? 'WARNING', message:r.extra?.message ?? '' })));
+    findings.push(...result.results.map((r) => ({ rule:String(r.check_id).split(/[/.]/).filter((part) => part.startsWith('synaptree-')).pop() ?? r.check_id, path:normalizeScanPath(r.path), line:r.start?.line ?? 1, severity:r.extra?.severity ?? 'WARNING', message:r.extra?.message ?? '' })));
   }
   return { findings, scanned };
 }

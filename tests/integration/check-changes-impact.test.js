@@ -122,3 +122,54 @@ test('check_changes impact report matches hand counts on a live index', { skip: 
   assert.equal(stale.summary.callers_complete, false);
   assert.equal(stale.notes[0], `# caller data from index @${headSha.slice(0, 7)}, head @${staleSha.slice(0, 7)}`);
 });
+
+// Real Semgrep, no scan stub. Runs only when SYNAPTREE_SEMGREP_CMD names a working semgrep binary.
+// The head commit adds src/env-use.js, which reads process.env directly; the repo rule
+// synaptree-direct-env-access (ERROR) must surface as a check_changes item and block.
+const SEMGREP_CMD = process.env.SYNAPTREE_SEMGREP_CMD;
+test('check_changes reports real Semgrep findings and counts them as blocking', { skip: !uri || !SEMGREP_CMD }, async (t) => {
+  const db = new Db({ db: { uri, username: process.env.SYNAPTREE_TEST_NEO4J_USERNAME || '', password: process.env.SYNAPTREE_TEST_NEO4J_PASSWORD || '', database: process.env.SYNAPTREE_TEST_NEO4J_DATABASE || 'neo4j' } });
+  const id = crypto.randomUUID();
+  const tenant = { user_id: `check-changes-semgrep-test-${id}`, repo_name: `check-changes-semgrep-test-${id}` };
+  const project = tenant.repo_name;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'check-changes-semgrep-repo-'));
+  const storeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'check-changes-semgrep-store-'));
+  await db.init();
+  t.after(async () => {
+    try {
+      await db.run('MATCH (n {repo_name:$r}) WHERE n.user_id = $u DETACH DELETE n', { r: project, u: tenant.user_id }, { write: true });
+    } finally {
+      await db.driver.close();
+      fs.rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+      fs.rmSync(storeDir, { recursive: true, force: true, maxRetries: 3 });
+    }
+  });
+
+  const git = (...args) => execFileSync('git', ['-C', root, ...args], { encoding: 'utf8' }).trim();
+  const writeFiles = (files) => { for (const [rel, text] of Object.entries(files)) { fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true }); fs.writeFileSync(path.join(root, rel), text); } };
+  const commit = (message) => { git('add', '-A'); git('-c', 'commit.gpgsign=false', 'commit', '-q', '-m', message); return git('rev-parse', 'HEAD'); };
+
+  git('init', '-q', '-b', 'main');
+  git('config', 'user.name', 'Synaptree Test');
+  git('config', 'user.email', 'synaptree-test@example.invalid');
+  git('config', 'core.autocrlf', 'false');
+  writeFiles({ 'src/app.js': 'export function run() {\n  return 1;\n}\n' });
+  const baseSha = commit('base');
+
+  const ctx = { db, store: new Store(storeDir), cfg: {}, tenant: { user_id: tenant.user_id } };
+  const baseStats = await refreshIndex(ctx, project, { root });
+  assert.deepEqual(baseStats.errors, []);
+  assert.equal(baseStats.failed, 0);
+
+  writeFiles({ 'src/env-use.js': 'export function endpoint() {\n  return process.env.API_ENDPOINT;\n}\n' });
+  const headSha = commit('head');
+
+  const res = await checkChanges(ctx, { project, base: baseSha, head: 'HEAD' });
+  assert.equal(res.head_sha, headSha);
+  const envFindings = res.items.filter((i) => i.rule === 'synaptree-direct-env-access');
+  assert.equal(envFindings.length, 1, JSON.stringify(res.items));
+  assert.equal(envFindings[0].severity, 'ERROR');
+  assert.equal(envFindings[0].where, 'src/env-use.js:2');
+  assert.ok(res.blocking >= 1, `blocking=${res.blocking}`);
+  assert.equal(res.clean, false);
+});

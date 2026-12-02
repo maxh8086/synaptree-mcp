@@ -2,6 +2,7 @@
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import Parser from 'web-tree-sitter';
 
 const require = createRequire(import.meta.url);
@@ -9,11 +10,14 @@ let ready = null;
 const languages = new Map();
 
 const bundledDir = () => path.join(path.dirname(require.resolve('tree-sitter-wasms/package.json')), 'out');
+// Pinned grammars vendored with the repo (see grammars/LICENSE-tree-sitter-dart.txt and docs/language-coverage-baseline.md).
+const vendoredDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'grammars');
 
-// A grammar in grammars_dir wins (newer or extra builds); anything missing falls back to the bundled set.
+// A grammar in grammars_dir wins (newer or extra builds); then the vendored pins; anything missing falls back to the bundled set.
 function wasmFile(extra, name) {
   const file = `tree-sitter-${name}.wasm`;
   if (extra && fs.existsSync(path.join(extra, file))) return path.join(extra, file);
+  if (fs.existsSync(path.join(vendoredDir, file))) return path.join(vendoredDir, file);
   return path.join(bundledDir(), file);
 }
 

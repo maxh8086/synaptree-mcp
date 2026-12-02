@@ -5,6 +5,8 @@ import { runTool } from '../../src/mcp.js';
 import { REFS_VERSION, RELINK_TYPES } from '../../src/constants.js';
 import { documentResourceRoot, indexFiles, indexRepository, sha256, walk } from '../../src/indexer.js';
 import { textPdf } from '../helpers/pdf-fixture.js';
+import { LANGS } from '../../src/langs.js';
+import { parserFor } from '../../src/parser.js';
 
 // In-memory stand-in for Db: records writes so incremental behaviour can be asserted without Neo4j.
 const fakeDb = () => {
@@ -117,6 +119,54 @@ test('indexes Objective-C grammar fixtures with imports, implementation methods,
   assert.equal(run.end_line, 3);
   assert.ok(db.edges.some((e) => e.type === 'IMPORTS' && e.from === 'proj.main.m' && e.to === 'proj.Helper.m'));
   assert.ok(db.edges.some((e) => e.type === 'CALLS' && e.from === run.qualified_name && e.to === start.qualified_name && e.line === 3));
+});
+
+test('loads the vendored Dart grammar (ABI 13-14) and parses a Dart file', async () => {
+  const parser = await parserFor(LANGS.dart);
+  assert.ok(parser, 'vendored dart grammar loads');
+  const tree = parser.parse(fs.readFileSync(path.resolve('tests/fixtures/language-coverage/dart/main.dart'), 'utf8'));
+  assert.equal(tree.rootNode.type, 'program');
+  assert.equal(tree.rootNode.hasError, false);
+  parser.delete();
+});
+
+test('indexes Dart grammar fixtures with classes, methods, functions and ranges', async () => {
+  const db = fakeDb();
+  const root = path.resolve('tests/fixtures/language-coverage/dart');
+  const result = await indexRepository(db, T, 'proj', root);
+  assert.equal(result.indexed, 2);
+
+  const main = db.files.get('main.dart').nodes;
+  const widget = main.find((n) => n.name === 'Widget');
+  const run = main.find((n) => n.name === 'run');
+  const start = main.find((n) => n.name === 'start');
+  const entry = main.find((n) => n.name === 'main');
+  assert.ok(widget && run && start && entry);
+  assert.equal(widget.label, 'Class');
+  assert.equal(widget.start_line, 3);
+  assert.equal(widget.end_line, 8);
+  assert.equal(run.label, 'Method');
+  assert.equal(run.start_line, 4);
+  assert.equal(run.end_line, 6);
+  assert.equal(start.label, 'Method');
+  assert.equal(entry.label, 'Function');
+  assert.equal(entry.start_line, 10);
+  assert.equal(entry.end_line, 12);
+});
+
+test('links Dart imports and calls to the expected endpoints and call lines', async () => {
+  const db = fakeDb();
+  const root = path.resolve('tests/fixtures/language-coverage/dart');
+  await indexRepository(db, T, 'proj', root);
+
+  const main = db.files.get('main.dart').nodes;
+  const run = main.find((n) => n.name === 'run');
+  const start = main.find((n) => n.name === 'start');
+  const entry = main.find((n) => n.name === 'main');
+  const helper = db.files.get('helper.dart').nodes.find((n) => n.name === 'helper');
+  assert.ok(db.edges.some((e) => e.type === 'IMPORTS' && e.from === 'proj.main.dart' && e.to === 'proj.helper.dart'));
+  assert.ok(db.edges.some((e) => e.type === 'CALLS' && e.from === run.qualified_name && e.to === start.qualified_name && e.line === 5));
+  assert.ok(db.edges.some((e) => e.type === 'CALLS' && e.from === entry.qualified_name && e.to === helper.qualified_name && e.line === 11));
 });
 
 test('v2 receiver proof keeps only the composition-root Llm call trusted', async () => {
