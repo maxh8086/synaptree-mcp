@@ -117,10 +117,10 @@ test('get_architecture returns bounded distinct trusted CALLS fan-in and fan-out
   const fanOut = calls.find((c) => c.cy?.includes('AS callees'));
   assert.match(fanIn.cy, /\[e:CALLS\]->/);
   assert.match(fanIn.cy, /count\(DISTINCT caller\.qualified_name\)/);
-  assert.match(fanIn.cy, /ORDER BY count DESC, qualified_name ASC LIMIT \$hotspotLimit/);
+  assert.match(fanIn.cy, /ORDER BY count DESC, qualified_name ASC LIMIT toInteger\(\$hotspotLimit\)/);
   assert.match(fanOut.cy, /\[e:CALLS\]->/);
   assert.match(fanOut.cy, /count\(DISTINCT callee\.qualified_name\)/);
-  assert.match(fanOut.cy, /ORDER BY count DESC, qualified_name ASC LIMIT \$hotspotLimit/);
+  assert.match(fanOut.cy, /ORDER BY count DESC, qualified_name ASC LIMIT toInteger\(\$hotspotLimit\)/);
   for (const query of [fanIn, fanOut]) {
     assert.equal(query.params.hotspotLimit, 10);
     assert.ok(query.params.testPath);

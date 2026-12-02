@@ -83,6 +83,7 @@
 
 ### Fixed
 - The documented OCR install command installed nothing because the packages were declared as optional peer dependencies; the declarations are removed.
+- `get_architecture` and the HTML graph export failed on a real Neo4j with `is not a valid value` because their row limits were sent as floating-point numbers. Both now pass integers to `LIMIT`.
 - `check_overlap` legacy `merge-tree` (git before 2.38) now reports a modify/delete conflict when the surviving side differs from the base. A clean delete is still not reported, and the pair stays `unknown`.
 - Scan findings take the rule id from the last `synaptree-` path segment of the Semgrep check id, so a repository folder named `synaptree-*` no longer replaces the rule id.
 
