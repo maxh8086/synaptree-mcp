@@ -79,12 +79,56 @@ export class Db {
 
   async ping() { await this.run('RETURN 1 AS ok'); return true; }
 
-  async beginIndexBuild(t) {
+  async beginIndexBuild(t, options = {}) {
     const token = crypto.randomUUID();
-    await this.run(`MERGE ${STATE} ON CREATE SET s.write_seq = 0, s.linked_seq = 0
-      SET s.writer_token = $token, s.readiness = 'building', s.policy_version = $policy,
-          s.revision = coalesce(s.revision, 0) + 1`, { ...params(t), token, policy: REFS_VERSION }, { write: true });
+    if (options && Object.hasOwn(options, 'expectedRevision')) {
+      const session = this.driver.session({ database: this.database });
+      try {
+        await session.executeWrite(async (tx) => {
+          await tx.run(`MERGE ${STATE} ON CREATE SET s.write_seq = 0, s.linked_seq = 0, s.revision = 0`, params(t));
+          await tx.run(`MATCH ${STATE} SET s.lock = true`, params(t));
+          const state = await tx.run(`MATCH ${STATE} RETURN coalesce(s.revision, 0) AS revision, s.writer_token AS writer_token`, params(t));
+          const current = state.records[0];
+          const revision = current ? num(current.get('revision')) : 0;
+          if (revision !== options.expectedRevision || current?.get('writer_token')) {
+            throw Object.assign(new Error('index_conflict'), { code: 'index_conflict', status: 409, retryable: true, extra: { code: 'index_conflict' } });
+          }
+          await tx.run(`MATCH ${STATE} SET s.writer_token = $token, s.readiness = 'building', s.policy_version = $policy,
+            s.revision = coalesce(s.revision, 0) + 1`, { ...params(t), token, policy: REFS_VERSION });
+        });
+      } finally { await session.close(); }
+    } else {
+      await this.run(`MERGE ${STATE} ON CREATE SET s.write_seq = 0, s.linked_seq = 0
+        SET s.writer_token = $token, s.readiness = 'building', s.policy_version = $policy,
+            s.revision = coalesce(s.revision, 0) + 1`, { ...params(t), token, policy: REFS_VERSION }, { write: true });
+    }
     return token;
+  }
+
+  async indexWriteRevision(t) {
+    const [row] = await this.run(`OPTIONAL MATCH ${STATE} RETURN coalesce(s.revision, 0) AS revision`, params(t));
+    return num(row?.revision ?? 0);
+  }
+
+  async pdfState(t) {
+    const rows = await this.run(`MATCH (f:File {user_id:$u, repo_name:$r, language:'pdf'})
+      RETURN f.user_id AS user_id, f.repo_name AS repo_name, f.file_path AS file_path, f.sha256 AS sha256,
+        f.document_status AS document_status, f.document_skip_reason AS document_skip_reason,
+        f.document_extraction_version AS document_extraction_version, f.pdf_native_pending AS pdf_native_pending,
+        f.pdf_ocr_revision AS pdf_ocr_revision, f.pdf_ocr_attempted AS pdf_ocr_attempted,
+        f.pdf_ocr_partial AS pdf_ocr_partial, f.pdf_ocr_pages AS pdf_ocr_pages`, params(t));
+    return new Map(rows.map((row) => [row.file_path, row]));
+  }
+
+  async pdfPages(t, path, hash) {
+    return this.run(`MATCH (f:File {user_id:$u, repo_name:$r, language:'pdf', file_path:$path, sha256:$hash})
+      MATCH (p:Resource {user_id:$u, repo_name:$r, file_path:$path})
+      WHERE p.document_format = 'pdf' AND p.page IS NOT NULL
+      RETURN p.page AS page, p.document_content AS document_content, p.document_terms AS document_terms,
+        p.document_truncated AS document_truncated, p.document_scope AS document_scope,
+        p.document_format AS document_format, p.document_only AS document_only, p.document_ocr AS document_ocr,
+        p.document_ocr_revision AS document_ocr_revision, p.pdf_ocr_native_text AS pdf_ocr_native_text
+      ORDER BY p.page`, { ...params(t), path, hash });
   }
 
   async finishIndexBuild(t, token) {
