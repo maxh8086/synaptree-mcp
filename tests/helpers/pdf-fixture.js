@@ -204,12 +204,12 @@ export async function scannedPdf(pageCount = 2, imagePath = new URL('../fixtures
   const compressed = deflateSync(rgb);
   const objects = [];
   const kids = [];
-  const imagePage = 3 + (pageCount - 1) * 2;
+  const scanIndex = pageCount === 1 ? 0 : 1;
   objects.push('<< /Type /Catalog /Pages 2 0 R >>');
   objects.push(`<< /Type /Pages /Kids [${Array.from({ length: pageCount }, (_, i) => `${3 + i * 2} 0 R`).join(' ')}] /Count ${pageCount} >>`);
   for (let i = 0; i < pageCount; i++) {
     const pageId = 3 + i * 2;
-    if (i === 1) {
+    if (i === scanIndex) {
       const imageId = 3 + pageCount * 2;
       const contentId = pageId + 1;
       objects.push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /Im0 ${imageId} 0 R >> >> /Contents ${contentId} 0 R >>`);
