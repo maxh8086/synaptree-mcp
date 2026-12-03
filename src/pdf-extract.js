@@ -16,14 +16,14 @@ function assetPath(directory, filename, pattern) {
   return path.join(packageRoot, directory, filename);
 }
 
-class LocalCMapReaderFactory {
+export class LocalCMapReaderFactory {
   async fetch({ name }) {
     const cMapData = new Uint8Array(await readFile(assetPath('cmaps', name, /^[A-Za-z0-9._-]+\.bcmap$/)));
     return { cMapData, isCompressed: true };
   }
 }
 
-class LocalStandardFontDataFactory {
+export class LocalStandardFontDataFactory {
   async fetch({ filename }) {
     return new Uint8Array(await readFile(assetPath('standard_fonts', filename, /^[A-Za-z0-9._-]+\.(?:pfb|ttf)$/i)));
   }

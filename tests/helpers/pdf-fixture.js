@@ -1,3 +1,8 @@
+import { createRequire } from 'node:module';
+import { deflateSync } from 'node:zlib';
+
+const require = createRequire(import.meta.url);
+
 export function textPdf(lines) {
   const objects = [
     '<< /Type /Catalog /Pages 2 0 R >>',
@@ -97,4 +102,49 @@ export function imageOnlyPdf() {
   for (const offset of offsets.slice(1)) pdf += `${String(offset).padStart(10, '0')} 00000 n \n`;
   pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
   return Buffer.from(pdf, 'binary');
+}
+// A blank first page followed by a lossless raster scan, then blank pages as requested.
+export async function scannedPdf(pageCount = 2, imagePath = new URL('../fixtures/images/text-light.png', import.meta.url)) {
+  const { createCanvas, loadImage } = require('@napi-rs/canvas');
+  const image = await loadImage(imagePath);
+  const canvas = createCanvas(image.width, image.height);
+  const context = canvas.getContext('2d');
+  context.drawImage(image, 0, 0);
+  const rgba = context.getImageData(0, 0, image.width, image.height).data;
+  const rgb = Buffer.alloc(image.width * image.height * 3);
+  for (let src = 0, dst = 0; src < rgba.length; src += 4) {
+    rgb[dst++] = rgba[src]; rgb[dst++] = rgba[src + 1]; rgb[dst++] = rgba[src + 2];
+  }
+  const compressed = deflateSync(rgb);
+  const objects = [];
+  const kids = [];
+  const imagePage = 3 + (pageCount - 1) * 2;
+  objects.push('<< /Type /Catalog /Pages 2 0 R >>');
+  objects.push(`<< /Type /Pages /Kids [${Array.from({ length: pageCount }, (_, i) => `${3 + i * 2} 0 R`).join(' ')}] /Count ${pageCount} >>`);
+  for (let i = 0; i < pageCount; i++) {
+    const pageId = 3 + i * 2;
+    if (i === 1) {
+      const imageId = 3 + pageCount * 2;
+      const contentId = pageId + 1;
+      objects.push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /Im0 ${imageId} 0 R >> >> /Contents ${contentId} 0 R >>`);
+      const stream = 'q 460 0 0 250 76 271 cm /Im0 Do Q';
+      objects.push(`<< /Length ${Buffer.byteLength(stream)} >>\nstream\n${stream}\nendstream`);
+    } else {
+      objects.push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>`);
+      objects.push('<< /Length 0 >>\nstream\n\nendstream');
+    }
+  }
+  const imageId = objects.length + 1;
+  objects.push(`<< /Type /XObject /Subtype /Image /Width ${image.width} /Height ${image.height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /Length ${compressed.length} >>\nstream\n${compressed.toString('latin1')}\nendstream`);
+  let pdf = '%PDF-1.4\n';
+  const offsets = [0];
+  for (let i = 0; i < objects.length; i++) {
+    offsets.push(Buffer.byteLength(pdf, 'latin1'));
+    pdf += `${i + 1} 0 obj\n${objects[i]}\nendobj\n`;
+  }
+  const xref = Buffer.byteLength(pdf, 'latin1');
+  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  for (const offset of offsets.slice(1)) pdf += `${String(offset).padStart(10, '0')} 00000 n \n`;
+  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+  return Buffer.from(pdf, 'latin1');
 }
