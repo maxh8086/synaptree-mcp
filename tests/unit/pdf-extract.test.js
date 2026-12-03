@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { extractPdf } from '../../src/pdf-extract.js';
 import { imageOnlyPdf, japaneseCidPdf, repeatedTextPdf, textPdf } from '../helpers/pdf-fixture.js';
@@ -28,6 +29,28 @@ test('extractPdf rejects both AES-128 password states without prompting', async 
   const passwordRequired = readFileSync(new URL('../fixtures/documents/password-required-aes128.pdf', import.meta.url));
   assert.deepEqual(await extractPdf(emptyPassword), { status: 'skipped', reason: 'encrypted' });
   assert.deepEqual(await extractPdf(passwordRequired), { status: 'skipped', reason: 'encrypted' });
+});
+
+test('invalid, encrypted, oversized, and native-text extraction works without Skia', () => {
+  const script = `
+    const Module = require('node:module');
+    const load = Module._load;
+    Module._load = function (request, ...args) {
+      if (request === '@napi-rs/canvas') throw new Error('Skia must not be loaded by native extraction');
+      return load.call(this, request, ...args);
+    };
+    Promise.all([import('./src/pdf-extract.js'), import('./tests/helpers/pdf-fixture.js')]).then(async ([extract, fixture]) => {
+      const emptyPassword = require('node:fs').readFileSync('./tests/fixtures/documents/empty-password-aes128.pdf');
+      const invalid = await extract.extractPdf(Buffer.from('not a PDF'));
+      const encrypted = await extract.extractPdf(emptyPassword);
+      const oversized = await extract.extractPdf(fixture.textPdf(['large']), { maxBytes: 1 });
+      const nativeText = await extract.extractPdf(fixture.textPdf(['native text']));
+      if (invalid.reason !== 'invalid_pdf' || encrypted.reason !== 'encrypted' || oversized.reason !== 'oversize'
+        || nativeText.status !== 'ok' || nativeText.pages[0].text !== 'native text') process.exitCode = 1;
+    }).catch((error) => { console.error(error); process.exitCode = 1; });
+  `;
+  const child = spawnSync(process.execPath, ['-e', script], { encoding: 'utf8' });
+  assert.equal(child.status, 0, child.stderr || child.stdout);
 });
 
 test('extractPdf decodes Japanese CID text through the bundled CMap and standard font readers', async () => {
