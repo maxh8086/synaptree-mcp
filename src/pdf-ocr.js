@@ -188,13 +188,59 @@ export async function renderPdfPage(doc, number, { factory = new CanvasFactory()
   });
 }
 
-export async function recognizePdfPage(input, pageNumber, { modulesDir } = {}) {
+export async function openPdfOcrSession(input, { modulesDir, recognizerFactory = startTesseract } = {}) {
   const packages = resolveOcrPackages({ modulesDir });
-  if (!packages.ok) throw new Error(`ocr_unavailable: ${packages.missing.join(', ')}`);
+  if (!packages.ok) throw new Error('runtime_unavailable');
   const bytes = Uint8Array.from(input);
   const { VerbosityLevel, getDocument } = await import('pdfjs-dist/legacy/build/pdf.mjs');
   const { options, factory } = buildOcrGetDocumentOptions(bytes);
   const task = getDocument({ ...options, verbosity: VerbosityLevel.WARNINGS });
+  let worker = null;
+  try {
+    const doc = await task.promise;
+    worker = await recognizerFactory(packages.paths);
+    return {
+      async recognize(pageNumber) {
+        try {
+          const result = await renderPdfPage(doc, pageNumber, { factory });
+          if (result.status !== 'ok') return { outcome: result.reason === 'no_paint' ? 'no_paint' : result.status,
+            reason: result.reason };
+          const recognition = await worker.recognise(result.png);
+          const scored = scoreRecognition(recognition, IMAGE_LIMITS);
+          const text = String(recognition?.text ?? '').trim();
+          const outcome = scored.status === 'indexed' ? 'indexed'
+            : !text ? 'no_tokens' : !(Number(recognition?.confidence) >= IMAGE_LIMITS.minConfidence)
+              ? 'low_confidence' : 'no_text';
+          return { ...scored, outcome, pngBytes: result.png.length };
+        } catch (error) {
+          if (['no_hit', 'pixel_limit', 'invalid_geometry', 'canvas_limit', 'png_limit'].includes(error.message)) {
+            return { outcome: error.message };
+          }
+          return { outcome: 'render_error' };
+        }
+      },
+      async close() {
+        try { await worker?.terminate(); }
+        finally {
+          worker = null;
+          await task.destroy().catch(() => {});
+        }
+      },
+    };
+  } catch (error) {
+    await worker?.terminate().catch(() => {});
+    await task.destroy().catch(() => {});
+    throw error;
+  }
+}
+
+export async function recognizePdfPage(input, pageNumber, options = {}) {
+  const packages = resolveOcrPackages(options);
+  if (!packages.ok) throw new Error(`ocr_unavailable: ${packages.missing.join(', ')}`);
+  const bytes = Uint8Array.from(input);
+  const { VerbosityLevel, getDocument } = await import('pdfjs-dist/legacy/build/pdf.mjs');
+  const { options: documentOptions, factory } = buildOcrGetDocumentOptions(bytes);
+  const task = getDocument({ ...documentOptions, verbosity: VerbosityLevel.WARNINGS });
   let worker;
   try {
     const doc = await task.promise;
