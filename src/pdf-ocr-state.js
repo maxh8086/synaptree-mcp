@@ -23,7 +23,7 @@ export const PENDING_REASONS = Object.freeze(['startup_timeout', 'page_timeout',
 export const REJECTED_REASONS = Object.freeze(['pixel_limit', 'invalid_geometry', 'canvas_limit', 'png_limit', 'output_limit']);
 export const NO_HIT_REASONS = Object.freeze(['no_paint', 'low_confidence', 'no_tokens', 'no_text', 'no_hit']);
 export const NATIVE_REASONS = Object.freeze(['native_timeout', 'native_error', 'invalid_pdf', 'encrypted',
-  'oversize', 'too_many_pages', 'too_much_text']);
+  'oversize', 'too_many_pages', 'too_much_text', 'no_text']);
 const reasons = new Set([...PENDING_REASONS, ...REJECTED_REASONS, ...NO_HIT_REASONS, ...NATIVE_REASONS]);
 const clone = (value) => value == null ? value : structuredClone(value);
 const ordinal = (value) => String(value ?? '').replaceAll('\\', '/');
@@ -106,12 +106,12 @@ function restoreResource(resource) {
     if (typeof next.pdf_ocr_native_text === 'string') {
       next.documentContent = next.pdf_ocr_native_text;
       next.documentTokenContent = next.pdf_ocr_native_text;
+      next.document_terms = documentTokenDigests(next.pdf_ocr_native_text).join(' ');
     }
     delete next.document_ocr;
     delete next.document_ocr_revision;
     delete next.pdf_ocr_native_text;
     delete next.documentTruncated;
-    delete next.document_terms;
   }
   return next;
 }
@@ -184,6 +184,8 @@ export function transitionPdfOcr(file, resources, event, data = {}) {
   if (event === 'hash_changed') {
     rows = [];
     next.pdf_ocr_pages = '[]';
+    delete next.pdf_ocr_revision;
+    delete next.pdf_ocr_attempted;
     pages = pages.map(restoreResource);
     next.sha256 = data.sha256;
     next.pdf_ocr_attempted = false;
@@ -241,7 +243,7 @@ export function transitionPdfOcr(file, resources, event, data = {}) {
     next.pdf_ocr_pages = serializePdfOcrPages([...rows.filter((row) => row.page !== page), row]);
     next.pdf_ocr_attempted = true;
     next.pdf_ocr_partial = parsePdfOcrPages(next.pdf_ocr_pages)
-      .some((row) => ['unattempted', 'pending', 'rejected'].includes(row.state));
+      .some((row) => ['unattempted', 'pending', 'rejected'].includes(row.state)) || Boolean(next.pdf_native_pending);
     return { file: next, resources: pages };
   }
   return { file: next, resources: pages };

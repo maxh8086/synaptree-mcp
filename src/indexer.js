@@ -8,9 +8,12 @@ import { buildFile, linkRefs, NameIndex, resolveImports, proveLlmBinding } from 
 import { deriveSourceFacts } from './refactor-candidates.js';
 import { DEFAULT_IGNORE_DIRS, REFS_VERSION, currentRefs } from './constants.js';
 import { ignoredPaths } from './gitignore.js';
-import { DOCUMENT_EXTRACTION_VERSION, documentScope } from './document.js';
+import { DOCUMENT_EXTRACTION_VERSION, documentScope, documentTokenDigests, documentTokens } from './document.js';
 import { extractPdf } from './pdf-extract.js';
 import { IMAGE_EXTRACTION_VERSION, IMAGE_LIMITS, createOcrSession, isImageFile, newImageRun, recogniseImage, resolveOcrPackages, startTesseract } from './image-ocr.js';
+import { supervisePdfNative, withPdfOcrRun } from './pdf-ocr-process.js';
+import { PDF_OCR_REVISION, createPdfOcrSlotCounter, countPdfOcrCoverage, orderPdfOcrFiles,
+  parsePdfOcrPages, selectDuePdfOcrPages, serializePdfOcrPages, transitionPdfOcr } from './pdf-ocr-state.js';
 
 const MAX_BYTES = 1_000_000;
 export const sha256 = (s) => crypto.createHash('sha256').update(s).digest('hex');
@@ -66,6 +69,200 @@ export async function readBoundedFile(full, { maxBytes = MAX_BYTES, label = 'PDF
 
 export const readPdfFile = (full) => readBoundedFile(full, { maxBytes: MAX_BYTES, label: 'PDF' });
 export const readImageFile = (full) => readBoundedFile(full, { maxBytes: IMAGE_LIMITS.maxBytes, label: 'Image' });
+
+const PDF_RUNTIME_COMPONENTS = new Set(['pdfjs', 'canvas', 'tesseract', 'tesseract-core', 'english-data']);
+function allowlistedPdfMissing(values) {
+  const names = new Set();
+  for (const value of Array.isArray(values) ? values : []) {
+    const text = String(value).toLowerCase();
+    if (text === 'pdfjs' || text.startsWith('pdfjs-dist@')) names.add('pdfjs');
+    else if (text === 'canvas' || text.startsWith('@napi-rs/canvas@')) names.add('canvas');
+    else if (text === 'tesseract' || text.startsWith('tesseract.js@')) names.add('tesseract');
+    else if (text === 'tesseract-core' || text.startsWith('tesseract.js-core@')) names.add('tesseract-core');
+    else if (text === 'english-data' || text.startsWith('@tesseract.js-data/eng@')) names.add('english-data');
+  }
+  return [...names].sort();
+}
+const pdfResourceFromRow = (row) => ({ ...row, documentContent: row.document_content ?? '',
+  documentTruncated: Boolean(row.document_truncated), document_ocr: Boolean(row.document_ocr) });
+const pdfResourceToRow = (row) => ({
+  page: row.page, document_content: row.documentContent ?? '', document_terms: row.document_terms ?? '',
+  document_truncated: Boolean(row.documentTruncated), ...(row.document_scope ? { document_scope: row.document_scope } : {}),
+  document_format: 'pdf', document_only: true, ...(row.document_ocr ? { document_ocr: true } : {}),
+  ...(row.document_ocr_revision ? { document_ocr_revision: row.document_ocr_revision } : {}),
+  ...(typeof row.pdf_ocr_native_text === 'string' ? { pdf_ocr_native_text: row.pdf_ocr_native_text } : {}),
+});
+
+/** Shared disk-refresh gate; the caller supplies current File state and its stable page Resources. */
+export function needsPdfDiskWork(entry, file, documentVersion, { pdfOcr = false, recognisePdfs = false,
+  force = false, resources = [] } = {}) {
+  if (!entry || !isPdf(entry.rel)) return false;
+  if (force) return true;
+  const changed = file?.sha256 !== entry.hash;
+  const terminalNative = ['invalid_pdf', 'encrypted', 'oversize', 'too_many_pages', 'too_much_text']
+    .includes(file?.document_skip_reason);
+  if (changed || documentVersion !== DOCUMENT_EXTRACTION_VERSION || file?.pdf_native_pending) return true;
+  if (!pdfOcr) return resources.some((page) => page.document_ocr === true)
+    || Boolean(file?.pdf_ocr_revision || file?.pdf_ocr_pages);
+  if (terminalNative && !force) return false;
+  if (file?.pdf_ocr_revision !== PDF_OCR_REVISION) return true;
+  return Boolean(recognisePdfs && selectDuePdfOcrPages(file, { force }).length);
+}
+
+/**
+ * Stages PDF File/Resource properties without graph writes. Signature:
+ * stagePdfWork(db, tenant, entries, {known, documentVersions, pdfOcr, recognisePdfs, force, pdfOcrDeps}).
+ */
+export async function stagePdfWork(db, tenant, entries, { known = new Map(), documentVersions = new Map(),
+  pdfOcr = false, recognisePdfs = false, force = false, pdfOcrDeps = {} } = {}) {
+  const staged = new Map();
+  const nativeCandidates = [];
+  const counts = { attempted_pages: 0, recognized_pages: 0 };
+  let unavailable;
+  const pdfs = entries.filter((entry) => isPdf(entry.rel));
+  for (const entry of pdfs) {
+    const prior = known.get(entry.rel) ?? null;
+    const cachedRows = prior && prior.sha256 === entry.hash ? await db.pdfPages(tenant, entry.rel, entry.hash) : [];
+    const cached = cachedRows.map(pdfResourceFromRow);
+    if (!needsPdfDiskWork(entry, prior, documentVersions.get(entry.rel),
+      { pdfOcr, recognisePdfs, force, resources: cached })) continue;
+    let file = { ...(prior ?? {}), sha256: entry.hash, document_extraction_version: DOCUMENT_EXTRACTION_VERSION };
+    let resources = prior?.sha256 === entry.hash ? cached : [];
+    if (prior?.sha256 !== entry.hash) ({ file, resources } = transitionPdfOcr(file, resources, 'hash_changed', { sha256: entry.hash }));
+    if (pdfOcr && prior?.sha256 === entry.hash && file.pdf_ocr_revision !== PDF_OCR_REVISION) {
+      const pages = [...new Set([...parsePdfOcrPages(file.pdf_ocr_pages).map((row) => row.page),
+        ...resources.filter((row) => documentTokens(typeof row.pdf_ocr_native_text === 'string'
+          ? row.pdf_ocr_native_text : row.documentContent).length === 0).map((row) => row.page)])];
+      const changed = transitionPdfOcr(file, resources, 'revision_changed', { pages });
+      file = changed.file; resources = changed.resources;
+    }
+    const item = { entry, file, resources, native: null, eligiblePages: [], attemptedPages: 0, recognizedPages: 0 };
+    staged.set(entry.rel, item);
+    if (entry.documentSkip) {
+      item.native = { status: 'skip', reason: entry.documentSkip, pages: [] };
+      item.file = transitionPdfOcr(item.file, item.resources, 'native_result',
+        { status: 'skipped', reason: entry.documentSkip, pending: false }).file;
+      item.file.pdf_ocr_revision = PDF_OCR_REVISION;
+      item.file.pdf_ocr_pages = '[]';
+      item.file.pdf_ocr_partial = false;
+      continue;
+    }
+    if (!(entry.bytes instanceof Uint8Array)) continue;
+    nativeCandidates.push(item);
+  }
+
+  // Exhaust native handoffs before entering the shared OCR admission slot.
+  for (const item of nativeCandidates) {
+    let native;
+    try { native = await supervisePdfNative(item.entry.bytes, pdfOcrDeps); }
+    catch { native = { status: 'retry', reason: 'native_error', pages: [] }; }
+    item.native = native;
+    const reason = native.reason;
+    if (native.status === 'ok') {
+      const pages = native.pages ?? [];
+      item.eligiblePages = pages.filter(({ text = '' }) => documentTokens(text).length === 0).map(({ page }) => page);
+      const noText = !pages.some(({ text = '' }) => /\S/u.test(text));
+      const oldByPage = new Map(item.resources.map((page) => [page.page, page]));
+      item.resources = pages.map(({ page, text }) => {
+        const old = oldByPage.get(page);
+        if (old?.document_ocr && old.document_ocr_revision === PDF_OCR_REVISION) {
+          return { ...old, pdf_ocr_native_text: text };
+        }
+        return { page, documentContent: text, documentTokenContent: text,
+          documentTruncated: false, document_terms: documentTokenDigests(text).join(' ') };
+      });
+      item.file = transitionPdfOcr(item.file, item.resources, 'native_result',
+        { status: noText ? 'skipped' : 'indexed', reason: noText ? 'no_text' : undefined, pending: false }).file;
+      if (pdfOcr) {
+        const oldRows = parsePdfOcrPages(item.file.pdf_ocr_pages);
+        const priorEligible = new Set(item.eligiblePages);
+        const rows = item.eligiblePages.map((page) => oldRows.find((row) => row.page === page)
+          ?? { page, state: 'unattempted', attempted: false });
+        item.file.pdf_ocr_revision = PDF_OCR_REVISION;
+        item.file.pdf_ocr_pages = serializePdfOcrPages(rows);
+        item.file.pdf_ocr_partial = Boolean(item.file.pdf_native_pending || rows.some((row) =>
+          ['unattempted', 'pending', 'rejected'].includes(row.state)));
+        if (!priorEligible.size) item.file.pdf_ocr_partial = Boolean(item.file.pdf_native_pending);
+      }
+      item.nativeNoText = noText;
+    } else if (native.status === 'skip') {
+      item.file = transitionPdfOcr(item.file, item.resources, 'native_result',
+        { status: 'skipped', reason, pending: false }).file;
+      if (reason !== 'no_text') {
+        const purged = transitionPdfOcr(item.file, item.resources, 'refresh_disabled');
+        item.file = { ...purged.file, pdf_ocr_revision: PDF_OCR_REVISION, pdf_ocr_pages: '[]', pdf_ocr_partial: false };
+        item.resources = purged.resources;
+      }
+    } else {
+      item.file = transitionPdfOcr(item.file, item.resources, 'native_failed', { reason }).file;
+      if (recognisePdfs && pdfOcr && (!item.file.pdf_ocr_pages || item.file.pdf_ocr_pages === '[]')) {
+        item.file.pdf_ocr_revision = PDF_OCR_REVISION;
+        item.file = transitionPdfOcr(item.file, item.resources, 'enumeration_failed').file;
+      }
+    }
+    if (native.status === 'retry' && reason === 'runtime_unavailable') {
+      unavailable = pdfOcrDeps.missing ?? resolveOcrPackages().missing;
+    }
+  }
+
+  if (pdfOcr && recognisePdfs) {
+    const dueFiles = orderPdfOcrFiles([...staged.values()].filter((item) => {
+      const eligible = new Set(item.eligiblePages);
+      const pages = item.native?.status === 'ok'
+        ? selectDuePdfOcrPages(item.file, { force }).map((row) => row.page).filter((page) => eligible.has(page))
+        : item.native?.status === 'retry' ? selectDuePdfOcrPages(item.file, { force }).map((row) => row.page) : [];
+      item.duePages = pages;
+      return pages.length > 0 && item.native?.status !== 'skip';
+    }).map((item) => ({ ...item.file, path: item.entry.rel, relativePath: item.entry.rel, item })));
+    if (dueFiles.length) await (pdfOcrDeps.withPdfOcrRun ?? withPdfOcrRun)(pdfOcrDeps, async (run) => {
+      const slots = createPdfOcrSlotCounter();
+      for (const ordered of dueFiles) {
+        if ((run.remaining && run.remaining() <= 0) || slots.remaining <= 0) break;
+        const item = ordered.item;
+        const dispatched = new Set();
+        const callbackDeps = { supervisionCallbacks: {
+          onSpawn() { item.file.pdf_ocr_attempted = true; item.file.pdf_ocr_partial = true; },
+          onDispatch(page) { if (!slots.reserve()) return false; dispatched.add(page); counts.attempted_pages++; item.attemptedPages++; return true; },
+          onDispatchFailure() {},
+          onResult(frame) { slots.settle(frame.outcome); if (frame.outcome === 'no_paint') { counts.attempted_pages--; item.attemptedPages--; } },
+        } };
+        let outcome;
+        try { outcome = await run.ocr(item.entry.bytes, item.duePages, callbackDeps); }
+        catch { outcome = { status: 'pending', reason: 'worker_exit', results: [], reaped: true }; }
+        const byPage = new Map((outcome.results ?? []).map((result) => [result.number, result]));
+        for (const page of item.duePages) {
+          const result = byPage.get(page);
+          if (!result && !dispatched.has(page) && ['page_budget', 'run_budget'].includes(outcome.reason)) continue;
+          const transitioned = transitionPdfOcr(item.file, item.resources, 'page_result', result
+            ? { page, outcome: result.outcome, reason: result.outcome, text: result.text, tokenText: result.tokenText,
+              truncated: result.truncated, dispatched: dispatched.has(page) }
+            : { page, outcome: outcome.reason ?? 'worker_exit', reason: outcome.reason ?? 'worker_exit',
+              dispatched: dispatched.has(page) });
+          item.file = transitioned.file; item.resources = transitioned.resources;
+          if (result?.outcome === 'runtime_unavailable') unavailable = pdfOcrDeps.missing ?? resolveOcrPackages().missing;
+          if (result?.outcome === 'indexed'
+            && parsePdfOcrPages(transitioned.file.pdf_ocr_pages).some((row) => row.page === page && row.state === 'recognized')) {
+            counts.recognized_pages++; item.recognizedPages++;
+          }
+        }
+        if (outcome.reason === 'runtime_unavailable') unavailable = pdfOcrDeps.missing ?? resolveOcrPackages().missing;
+      }
+      counts.attempted_pages = slots.used;
+    });
+  }
+
+  for (const item of staged.values()) {
+    if (!pdfOcr) {
+      const purged = transitionPdfOcr(item.file, item.resources, 'refresh_disabled');
+      item.file = purged.file; item.resources = purged.resources;
+    }
+    item.resources = item.resources.map(pdfResourceToRow);
+    if (pdfOcr) item.file.pdf_ocr_partial = Boolean(item.file.pdf_native_pending || item.file.pdf_ocr_partial);
+  }
+  const coverage = countPdfOcrCoverage([...staged.values()].map(({ file }) => file), { enabled: pdfOcr });
+  const missing = allowlistedPdfMissing(unavailable);
+  return { staged, counts: { ...counts, ...coverage }, ...(missing.length ? { pdf_ocr_unavailable: { missing } } : {}) };
+}
 
 // Read-only walk: never writes into the repo being indexed. Skips gitignored entries (nested repositories use their
 // own rules) and configured ignores: a bare directory name (matched anywhere) or a root-relative path such as
@@ -186,17 +383,27 @@ async function withIndexWriter(db, t, work, meta = null) {
     const known = meta.known ?? await db.fileHashes(t);
     const documentVersions = meta.documentVersions ?? new Map();
     const stale = meta.files.length && db.staleRefs ? await db.staleRefs(t) : new Set();
-    const changed = !!meta.opts.force || meta.removals.some((p) => known.has(p)) || meta.files.some((f) => {
+    const hasChanges = () => !!meta.opts.force || meta.removals.some((p) => known.has(p)) || meta.files.some((f) => {
       const hash = f.hash ?? sha256(f.source ?? JSON.stringify(f.ast));
+      if (meta.productionPdf && isPdf(f.rel)) return meta.pdfStage.has(f.rel);
       return known.get(f.rel) !== hash || stale.has(f.rel) ||
         (documentVersionNeeded(f) && documentVersions.get(f.rel) !== DOCUMENT_EXTRACTION_VERSION) ||
         (f.image === true && imageNeedsWork({ rel: f.rel, hash }, known, meta.image, meta.opts.force));
     });
-    if (!changed) {
+    if (!hasChanges()) {
+      try { await db.indexReadState(t); return meta.emptyResult; } catch { /* v1, failed, or absent state needs a rebuild */ }
+    }
+    await meta.validatePdfStage?.();
+    if (!hasChanges()) {
       try { await db.indexReadState(t); return meta.emptyResult; } catch { /* v1, failed, or absent state needs a rebuild */ }
     }
   }
-  const token = await db.beginIndexBuild(t);
+  const token = await db.beginIndexBuild(t, meta?.expectedRevision === undefined
+    ? undefined : { expectedRevision: meta.expectedRevision });
+  if (token == null && meta?.expectedRevision !== undefined) {
+    throw Object.assign(new Error('index_conflict'), { code: 'index_conflict', status: 409, retryable: true,
+      extra: { code: 'index_conflict' } });
+  }
   try {
     const value = await work(token);
     if (value?.failed > 0 || meta?.incomplete) {
@@ -256,7 +463,8 @@ async function applyImage(db, t, project, entry, { image, known, writerToken }, 
   }
 }
 
-async function applyChanges(db, t, project, files, removals, { force, grammarsDir, embed, maxSource = 8192, prune, writerToken, pdfExtractor = extractPdf, image }, known, documentVersions) {
+async function applyChanges(db, t, project, files, removals, { force, grammarsDir, embed, maxSource = 8192, prune,
+  writerToken, pdfExtractor = extractPdf, image, productionPdf = false, pdfStage = new Map(), deferredPdfs = new Set(), pdfOcr = false }, known, documentVersions) {
   known ??= files.length || removals.length ? await db.fileHashes(t) : new Map();
   documentVersions ??= await db.documentVersions?.(t) ?? new Map();
   const stale = !force && files.length ? await db.staleRefs(t) : new Set();
@@ -278,6 +486,58 @@ async function applyChanges(db, t, project, files, removals, { force, grammarsDi
       if (!imageNeedsWork({ rel, hash }, known, image, force)) { stats.skipped++; continue; }
       try { await applyImage(db, t, project, { ...entry, hash }, { image, known, writerToken }, stats, built); }
       catch (err) { stats.failed++; stats.errors.push(`${rel}: ${err.message}`.slice(0, 200)); }
+      continue;
+    }
+    if (productionPdf && isPdf(rel)) {
+      if (deferredPdfs.has(rel)) { stats.skipped++; continue; }
+      const staged = pdfStage.get(rel);
+      if (!staged) { stats.skipped++; continue; }
+      try {
+        const symbols = staged.resources.map((page) => ({ name: `page ${page.page}`, kind: 'Resource', parent: -1,
+          page: page.page, documentContent: page.document_content ?? '',
+          documentTokenContent: page.document_content ?? '', documentTruncated: Boolean(page.document_truncated),
+          documentOnly: true, documentFormat: 'pdf' }));
+        const f = buildFile(project, rel, { symbols, imports: [], refs: [], routes: [] },
+          { lang: 'pdf', documentRoot: documentResourceRoot(project, rel, 'pdf') });
+        const file = f.nodes.find((node) => node.label === 'File');
+        file.sha256 = hash;
+        file.document_only = true;
+        file.document_extraction_version = DOCUMENT_EXTRACTION_VERSION;
+        file.document_status = staged.file.document_status ?? 'skipped';
+        if (staged.file.document_skip_reason) file.document_skip_reason = staged.file.document_skip_reason;
+        file.pdf_native_pending = Boolean(staged.file.pdf_native_pending);
+        if (pdfOcr) {
+          file.pdf_ocr_revision = staged.file.pdf_ocr_revision;
+          file.pdf_ocr_attempted = Boolean(staged.file.pdf_ocr_attempted);
+          file.pdf_ocr_partial = Boolean(staged.file.pdf_ocr_partial);
+          file.pdf_ocr_pages = staged.file.pdf_ocr_pages ?? '[]';
+        }
+        file.refs = JSON.stringify({ v: REFS_VERSION, pending: f.pending, imports: f.imports, trustedReceivers: [] });
+        const byPage = new Map(staged.resources.map((page) => [page.page, page]));
+        const scope = documentScope(t.user_id, project);
+        for (const node of f.nodes) if (node.label === 'Resource' && node.document_format === 'pdf') {
+          const cached = byPage.get(node.page);
+          node.document_scope = scope;
+          if (cached) {
+            node.document_content = cached.document_content ?? '';
+            node.document_terms = cached.document_terms ?? '';
+            node.document_truncated = Boolean(cached.document_truncated);
+            for (const prop of ['document_ocr', 'document_ocr_revision', 'pdf_ocr_native_text']) {
+              if (cached[prop] !== undefined) node[prop] = cached[prop];
+            }
+          }
+        }
+        await db.replaceFile(t, rel, f.nodes, f.edges, writerToken);
+        built.push(f);
+        stats.indexed++;
+        if (file.document_status === 'skipped') {
+          stats.documents_skipped = (stats.documents_skipped ?? 0) + 1;
+          stats.documents_skipped_by_reason ??= {};
+          const reason = file.document_skip_reason ?? 'unknown';
+          stats.documents_skipped_by_reason[reason] = (stats.documents_skipped_by_reason[reason] ?? 0) + 1;
+        }
+        (stats._pdfOcrCommitted ??= []).push(rel);
+      } catch (err) { stats.failed++; stats.errors.push(`${rel}: ${err.message}`.slice(0, 200)); }
       continue;
     }
     const documentVersionOld = documentVersionNeeded(entry) && documentVersions.get(rel) !== DOCUMENT_EXTRACTION_VERSION;
@@ -376,7 +636,11 @@ async function indexDisk(db, t, project, root, opts) {
     readErrors++;
     firstError ??= `${rel}: ${err.message}`;
   };
+  const productionPdf = !opts.pdfExtractor && typeof db.pdfState === 'function' && typeof db.pdfPages === 'function'
+    && typeof db.indexWriteRevision === 'function';
+  const expectedRevision = productionPdf ? await db.indexWriteRevision(t) : undefined;
   const known = await db.fileHashes(t);
+  const pdfStates = productionPdf ? await db.pdfState(t) : new Map();
   const documentVersions = await db.documentVersions?.(t) ?? new Map();
   const imageVersions = await db.imageVersions?.(t) ?? new Map();
   const limits = { ...IMAGE_LIMITS, ...(opts.ocr?.limits ?? {}) };
@@ -416,6 +680,21 @@ async function indexDisk(db, t, project, root, opts) {
     }
     images.sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0));
     files.push(...images);
+    const pdfStageResult = productionPdf ? await stagePdfWork(db, t, files, { known: pdfStates,
+      documentVersions, pdfOcr: !!opts.pdfOcr, recognisePdfs: !!opts.recognisePdfs,
+      force: !!opts.force, pdfOcrDeps: opts.pdfOcrDeps }) : { staged: new Map(), counts: {} };
+    const pdfStage = pdfStageResult.staged;
+    const deferredPdfs = new Set();
+    const validatePdfStage = async () => {
+      for (const [rel, item] of [...pdfStage]) {
+        try {
+          const latest = await readPdfFile(path.resolve(root, ...rel.split('/')));
+          if (latest.hash === item.entry.hash) continue;
+        } catch { /* disappearance or an unstable bounded read defers this file */ }
+        pdfStage.delete(rel);
+        deferredPdfs.add(rel);
+      }
+    };
     const emptyUnregisteredWalk = !listed && known.size > 0 && !opts.sameRegisteredRoot;
     let reason;
     if (readErrors || emptyUnregisteredWalk) {
@@ -424,8 +703,11 @@ async function indexDisk(db, t, project, root, opts) {
     const present = new Set(files.map((f) => f.rel));
     const removals = readErrors || emptyUnregisteredWalk ? [] : [...known.keys()].filter((p) => !present.has(p)
       && (listed > 0 || isMarkdown(p) || isPdf(p) || isImageFile(p)));
-    const work = (writerToken) => applyChanges(db, t, project, files, removals, { ...opts, writerToken, prune: !reason, image: { ...image, run: newImageRun() } }, known, documentVersions);
-    const meta = { files, removals, known, documentVersions, opts, image, incomplete: reason, emptyResult: { indexed: 0, skipped: files.length, failed: 0, errors: [], removed: 0, files: files.length, documents_skipped: 0, documents_skipped_by_reason: {} } };
+    const work = (writerToken) => applyChanges(db, t, project, files, removals, { ...opts, writerToken, prune: !reason,
+      image: { ...image, run: newImageRun() }, productionPdf, pdfStage, deferredPdfs }, known, documentVersions);
+    const meta = { files, removals, known, documentVersions, opts, image, productionPdf, pdfStage, validatePdfStage,
+      expectedRevision, incomplete: reason, emptyResult: { indexed: 0, skipped: files.length, failed: 0, errors: [], removed: 0,
+        files: files.length, documents_skipped: 0, documents_skipped_by_reason: {} } };
     const stats = await withIndexWriter(db, t, work, meta);
     stats.documents_skipped ??= 0;
     stats.documents_skipped_by_reason ??= {};
@@ -434,6 +716,26 @@ async function indexDisk(db, t, project, root, opts) {
     stats.images_skipped_by_reason ??= {};
     if (ocrUnavailable) stats.ocr_unavailable = { missing: ocrUnavailable };
     if (reason) stats.not_removed = (`nothing deleted: ${reason}`).slice(0, 200);
+    if (productionPdf) {
+      const committed = new Set(stats._pdfOcrCommitted ?? []);
+      delete stats._pdfOcrCommitted;
+      const coverageFiles = new Map(pdfStates);
+      for (const rel of removals) if (isPdf(rel)) coverageFiles.delete(rel);
+      let recognizedPages = 0;
+      for (const rel of committed) {
+        const item = pdfStage.get(rel);
+        if (!item) continue;
+        coverageFiles.set(rel, item.file);
+        recognizedPages += item.recognizedPages ?? 0;
+      }
+      const coverage = countPdfOcrCoverage([...coverageFiles.values()], { enabled: !!opts.pdfOcr });
+      stats.pdf_ocr = { attempted_pages: opts.pdfOcr ? (pdfStageResult.counts.attempted_pages ?? 0) : 0,
+        recognized_pages: opts.pdfOcr ? recognizedPages : 0, ...coverage };
+      if (pdfStageResult.pdf_ocr_unavailable) stats.pdf_ocr_unavailable = pdfStageResult.pdf_ocr_unavailable;
+    } else {
+      stats.pdf_ocr = { attempted_pages: 0, recognized_pages: 0, pending_pages: 0, rejected_pages: 0,
+        partial_files: 0, rejected_by_reason: {} };
+    }
     return { ...stats, removed: removals.length, files: files.length };
   } finally {
     await session?.close();

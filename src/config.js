@@ -45,6 +45,8 @@ export function loadConfig(env = process.env) {
     },
     // Text recognition for PNG and JPEG files (off by default). Needs the optional OCR packages; see README.
     imageOcr: /^(1|true|yes|on)$/i.test(env.SYNAPTREE_IMAGE_OCR || ''),
+    // Text recognition for scanned PDF pages is opt-in independently of image OCR.
+    pdfOcr: /^(1|true|yes|on)$/i.test(env.SYNAPTREE_PDF_OCR || ''),
     dataDir: env.SYNAPTREE_DATA_DIR || path.join(REPO_ROOT, 'data'),
     grammarsDir: env.SYNAPTREE_GRAMMARS_DIR || undefined,
     // Extra ignore entries (comma separated): bare dir names or root-relative paths.

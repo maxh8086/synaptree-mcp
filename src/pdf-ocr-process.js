@@ -68,12 +68,12 @@ async function supervise(mode, bytes, pages, deps = {}, budgetEnd = Infinity) {
       if (!validate('toChild', start)) reason ??= 'protocol_error'; else child.send(start);
     } else if (frame.type === 'native') { nativePages.push(...frame.pages); native = true; }
     else if (frame.type === 'ready') ready = true;
-    else if (frame.type === 'result') results.push(frame);
+    else if (frame.type === 'result') { results.push(frame); deps.supervisionCallbacks?.onResult?.(frame); }
     else if (frame.type === 'done') { done = true; if (frame.reason) reason ??= frame.reason; }
     signal();
   };
   child.on('message', receive);
-  child.once('spawn', () => { spawned = true; signal(); });
+  child.once('spawn', () => { spawned = true; deps.supervisionCallbacks?.onSpawn?.(mode); signal(); });
   child.on('error', () => { if (!exited) { reason ??= 'worker_exit'; live = false; signal(); } });
 
   let samplesFailed = 0, sampleInFlight = false;
@@ -119,8 +119,21 @@ async function supervise(mode, bytes, pages, deps = {}, budgetEnd = Infinity) {
     } else {
       for (const number of pages ?? []) {
         if (reason || !live || now() >= budgetEnd) { reason ??= 'run_budget'; break; }
+        let admitted = true;
+        try { admitted = deps.supervisionCallbacks?.onDispatch?.(number) !== false; }
+        catch { admitted = false; }
+        if (!admitted) { reason ??= 'page_budget'; break; }
         if (!validate('toChild', { type: 'page', number })) { reason = 'protocol_error'; break; }
-        child.send({ type: 'page', number });
+        let dispatchFailed = false;
+        const failedDispatch = () => {
+          if (dispatchFailed) return;
+          dispatchFailed = true;
+          deps.supervisionCallbacks?.onDispatchFailure?.(number);
+          reason ??= 'worker_exit';
+          signal();
+        };
+        try { child.send({ type: 'page', number }, (error) => { if (error) failedDispatch(); }); }
+        catch { failedDispatch(); reason ??= 'worker_exit'; break; }
         const pageDeadline = Math.min(now() + 30_000, budgetEnd);
         const got = await waitUntil(() => results.some((result) => result.number === number), pageDeadline, 'page_timeout');
         if (!got) { if (live) child.kill('SIGKILL'); break; }
@@ -137,7 +150,9 @@ async function supervise(mode, bytes, pages, deps = {}, budgetEnd = Infinity) {
     if (live) { try { child.kill('SIGKILL'); } catch {} }
     if (live && child.once) await exitPromise;
   }
-  const status = reason ? (SKIP_REASONS.has(reason) ? 'skip' : mode === 'native' ? 'retry' : 'pending') : 'ok';
+  // Once native pages have passed protocol validation, later teardown failure cannot revoke them.
+  const handedOffNative = mode === 'native' && native;
+  const status = handedOffNative ? 'ok' : reason ? (SKIP_REASONS.has(reason) ? 'skip' : mode === 'native' ? 'retry' : 'pending') : 'ok';
   return { status, reason: status === 'ok' ? undefined : reason ?? (mode === 'native' ? 'native_error' : 'worker_exit'), pages: nativePages, results, reaped: !live };
 }
 
@@ -147,7 +162,8 @@ export async function withPdfOcrRun(deps, callback) {
   return enterOcr(async () => {
     const now = deps.now ?? (() => performance.now());
     const budgetEnd = now() + 300_000;
-    const run = { ocr: (bytes, pages) => supervise('ocr', bytes, pages, deps, budgetEnd) };
+    const run = { remaining: () => Math.max(0, budgetEnd - now()),
+      ocr: (bytes, pages, overrides = {}) => supervise('ocr', bytes, pages, { ...deps, ...overrides }, budgetEnd) };
     return callback(run);
   });
 }
