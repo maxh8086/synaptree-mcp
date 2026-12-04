@@ -106,6 +106,7 @@ SYNAPTREE_GRAMMARS_DIR         (none)                   Extra tree-sitter-<name>
 SYNAPTREE_SUMMARIZE_ON_INDEX   off                      Local LLM writes summaries after indexing
 SYNAPTREE_SUMMARIZE_LIMIT      25                       Max symbols summarised per run
 SYNAPTREE_IMAGE_OCR            off                      Set to 1 to recognise text in PNG/JPEG files on explicit index_repository (see Image OCR)
+SYNAPTREE_PDF_OCR              off                      Set to 1 to recognise English scans in PDFs on explicit index_repository (see PDF OCR)
 SYNAPTREE_AST_WATCH            off                      Set to 1 to watch the start folder for code and memory changes
 SYNAPTREE_MODEL_DIR            <data dir>/models        Embedding model cache
 SYNAPTREE_EMBED_DTYPE          q8                       Embedding model precision
@@ -127,7 +128,7 @@ When git is available and the folder is a checkout, files ignored by git are not
 
 Re-running `index_repository` is incremental and prunes: files that were deleted, renamed or newly ignored lose their nodes, and Folder nodes with no remaining files are removed. `index_status` returns `head_sha`, `index_sha` and `head_changed`; `stale` is true when HEAD moved since the last index (or the project has not synced for the stale period). Re-run `index_repository` (or the git hooks in `scripts/git-hooks`) to refresh. Index from the main checkout path, not a worktree.
 
-`search_documents` searches Markdown sections and PDF text pages by exact Unicode letter/number tokens; every query token must occur in a result. It returns bounded excerpts and source coordinates. Markdown indexing stores up to 8,192 Unicode code points per section. PDF indexing reads only local text layers, with limits of 1 MB per file, 100 pages and 250,000 extracted code points. Image-only, encrypted, malformed or oversized PDFs are recorded as skipped documents. PDF pages are never rendered or OCR'd, and no remote PDF assets are used. Text in PNG and JPEG files is covered separately by [Image OCR](#image-ocr-opt-in). PDF edits are picked up by `index_repository`; the docs/designs watcher remains Markdown-only. Configuration values and source-search behavior are unchanged.
+`search_documents` searches Markdown sections and PDF text pages by exact Unicode letter/number tokens; every query token must occur in a result. It returns bounded excerpts and source coordinates. Markdown indexing stores up to 8,192 Unicode code points per section. PDF indexing reads only local files, with limits of 1 MB per file, 100 pages and 250,000 extracted code points. It indexes native text layers by default; optional scan OCR is described in [PDF OCR](#pdf-ocr-opt-in). Encrypted, malformed or oversized PDFs are recorded as skipped documents. No remote PDF assets are used. Text in PNG and JPEG files is covered separately by [Image OCR](#image-ocr-opt-in). PDF edits are picked up by `index_repository`; the docs/designs watcher remains Markdown-only. Configuration values and source-search behavior are unchanged.
 
 Local model for `SYNAPTREE_SUMMARIZE_ON_INDEX`: in a 36-answer screen of nine Ollama models, `llama3.2:3b-16k` scored 28/36 at 0.8 s/task, one answer behind `llama3.1:8b` (29/36, 6.1 s/task); models under 3B failed every summary task. See [docs/BENCHMARK.md](docs/BENCHMARK.md#local-model-for-summaries-and-review-thinker-role).
 
@@ -147,11 +148,27 @@ npm install --no-save tesseract.js@7.0.0 tesseract.js-core@7.0.0 @tesseract.js-d
 
 **When recognition runs.** Only on an explicit `index_repository`. Read tools refresh the index implicitly and never recognise: they keep unchanged image records, delete removed ones, and mark new or changed images pending, which removes their old text. An explicit run recognises pending and changed images in path order, up to 200 attempts and 5 minutes per run, with 30 seconds per image and 60 seconds to start the worker. An image that hits a limit stays pending, counts as partial, and is retried by the next explicit run.
 
-**Limits.** Files over 5 MiB are skipped as `oversize`. Images over 20,000,000 pixels are skipped as `too_many_pixels`, checked from the file header before decoding. Images whose header cannot be read are skipped as `invalid_image`. Mean confidence below 50 (of 100) is stored as no text. Recognised text is capped at 8,192 code points, the same rule as Markdown sections. Not covered: scanned PDFs, other languages and formats, handwriting, image descriptions and vision models.
+**Limits.** Files over 5 MiB are skipped as `oversize`. Images over 20,000,000 pixels are skipped as `too_many_pixels`, checked from the file header before decoding. Images whose header cannot be read are skipped as `invalid_image`. Mean confidence below 50 (of 100) is stored as no text. Recognised text is capped at 8,192 code points, the same rule as Markdown sections. Image OCR does not cover scanned PDFs, other languages and formats, handwriting, image descriptions or vision models.
 
 **Switch off.** Image text disappears from `search_documents` at once. The next successful refresh deletes the image records, including in a root that holds only images. Processes that share one database with different switch values delete and rebuild each other's image records, so keep the switch the same for a shared database.
 
 **Missing packages.** With the switch on and the packages not installed, `index_repository` reports `ocr_unavailable` with the missing package names. Stored text for unchanged images is kept.
+
+### PDF OCR (opt-in)
+
+Off by default and independent of Image OCR. With `SYNAPTREE_PDF_OCR=1`, an explicit `index_repository` can render scanned PDF pages and recognise English text on the local CPU. PDF.js, canvas and Tesseract use pinned local packages and bundled English assets. Recognition makes no network calls and writes no language cache to disk. Native text-layer indexing continues independently. A hit keeps the physical 1-based `page`. OCR hits also carry `"ocr": true`, for example `{"file":"invoice.pdf","page":2,"excerpt":"Invoice total","source_truncated":false,"ocr":true}`.
+
+**Install (optional).** Packages are pinned and are not added to `package.json`:
+
+```bash
+npm install --no-save --ignore-scripts tesseract.js@7.0.0 tesseract.js-core@7.0.0 @tesseract.js-data/eng@1.0.0
+```
+
+In Windows PowerShell use `npm.cmd` in place of `npm`. Set `$env:SYNAPTREE_PDF_OCR='1'` before starting the server (or `export SYNAPTREE_PDF_OCR=1` on Linux). In Docker, build with `docker compose build --build-arg WITH_OCR=1`, set `SYNAPTREE_PDF_OCR=1` in the service environment, then recreate it with `docker compose up -d --force-recreate synaptree`. The Compose service has a 1 GiB memory cap.
+
+**When recognition runs.** Read tools may refresh the index implicitly but never run OCR. They can expose previously indexed OCR text while the switch is on. Newly changed or discovered pages wait for an explicit `index_repository`. Use `force:true` to revisit completed pages. Failed or budget-deferred work remains retryable on a later explicit run. Turn the switch off and restart/recreate the serving process to hide OCR hits on the next search. Then run an explicit index to purge OCR data before downgrading or removing the OCR packages.
+
+**Limits and trust.** OCR is limited to trusted PDFs and English text. Each file is capped at 1 MB and 100 pages. Runs allow at most 200 OCR page attempts and five minutes, with 60 seconds to start and 30 seconds per page. The bounded child process is killable but is not a security sandbox. The serving container retains its mounts and database access. On Windows, qualify RSS sampling and both release targets with `node scripts/check-pdf-ocr-release.js` (Node 22 x64). Child RSS is capped at 512 MiB. The serving container's 1 GiB cap covers allocations outside child accounting. The release qualification script prints the bundled license and notice paths.
 
 ## What problem does it solve?
 

@@ -190,7 +190,7 @@ export function sevenPagePreflightPdf() {
   ]);
 }
 // A blank first page followed by a lossless raster scan, then blank pages as requested.
-export async function scannedPdf(pageCount = 2, imagePath = new URL('../fixtures/images/text-light.png', import.meta.url)) {
+export async function scannedPdf(pageCount = 2, imagePath = new URL('../fixtures/images/text-light.png', import.meta.url), { repeatImagePages = 1 } = {}) {
   const { createCanvas, loadImage } = require('@napi-rs/canvas');
   const image = await loadImage(imagePath);
   const canvas = createCanvas(image.width, image.height);
@@ -204,12 +204,12 @@ export async function scannedPdf(pageCount = 2, imagePath = new URL('../fixtures
   const compressed = deflateSync(rgb);
   const objects = [];
   const kids = [];
-  const scanIndex = pageCount === 1 ? 0 : 1;
+  const scanIndices = new Set(Array.from({ length: Math.min(pageCount, Math.max(1, repeatImagePages)) }, (_, i) => pageCount === 1 ? 0 : i + 1));
   objects.push('<< /Type /Catalog /Pages 2 0 R >>');
   objects.push(`<< /Type /Pages /Kids [${Array.from({ length: pageCount }, (_, i) => `${3 + i * 2} 0 R`).join(' ')}] /Count ${pageCount} >>`);
   for (let i = 0; i < pageCount; i++) {
     const pageId = 3 + i * 2;
-    if (i === scanIndex) {
+    if (scanIndices.has(i)) {
       const imageId = 3 + pageCount * 2;
       const contentId = pageId + 1;
       objects.push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /Im0 ${imageId} 0 R >> >> /Contents ${contentId} 0 R >>`);
