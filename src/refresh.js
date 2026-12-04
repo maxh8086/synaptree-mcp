@@ -13,7 +13,7 @@ export const meta = (ctx, p) => ctx.store.get('projects', {})[pkey(ctx, p)] ?? {
 export const setMeta = (ctx, p, patch) => ctx.store.update('projects', (all) => { all[pkey(ctx, p)] = { ...(all[pkey(ctx, p)] ?? {}), ...patch }; return all; });
 export const headSha = async (root) => (await git(root, ['rev-parse', 'HEAD']))?.trim() || null;
 
-// `explicit` is true only for index_repository: image recognition runs nowhere else.
+// `explicit` is true only for index_repository: OCR recognition runs nowhere else.
 export async function refreshIndex(ctx, project, { root, force, explicit = false } = {}) {
   const registeredRoot = meta(ctx, project).root;
   root ??= registeredRoot;
@@ -28,6 +28,7 @@ export async function refreshIndex(ctx, project, { root, force, explicit = false
   const stats = await indexRepository(ctx.db, t, project, root, {
     force, sameRegisteredRoot, grammarsDir: ctx.cfg.grammarsDir, embed: makeEmbedder(ctx.cfg, ctx.db), ignore: [...DEFAULT_IGNORE_DIRS, ...(ctx.cfg.ignore ?? [])],
     imageOcr: !!ctx.cfg.imageOcr, recogniseImages: !!explicit,
+    pdfOcr: !!ctx.cfg.pdfOcr, recognisePdfs: !!explicit,
   });
   if (!(stats.not_removed && !sameRegisteredRoot)) setMeta(ctx, project, { root, last_sync: Date.now(), index_sha: await headSha(root) });
   return stats;

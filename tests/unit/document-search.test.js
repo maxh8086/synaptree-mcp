@@ -32,6 +32,9 @@ test('document excerpts transfer unused window at boundaries and compute Markdow
   assert.equal(astral.line, 2);
   assert.equal(formatDocumentHit({ file_path: 'guide.pdf', document_format: 'pdf', page: 2,
     document_content: 'page term', document_truncated: false }, ['term']).page, 2);
+  assert.deepEqual(formatDocumentHit({ file_path: 'scan.pdf', document_format: 'pdf', page: 3, document_ocr: true,
+    document_content: 'recognized term', document_truncated: true }, ['term']),
+  { file: 'scan.pdf', page: 3, excerpt: 'recognized term', source_truncated: true, ocr: true });
 });
 
 test('document response uses stable schema, 128 KiB cap, and compact JSON parity', () => {

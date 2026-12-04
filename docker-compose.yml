@@ -22,11 +22,12 @@ services:
   synaptree:
     build:
       context: .
-      # Set WITH_OCR=1 to bake the optional OCR packages into the image (see README, "Image OCR").
+      # Set WITH_OCR=1 to bake the optional OCR packages into the image (see README, OCR sections).
       args:
         WITH_OCR: ${WITH_OCR:-0}
     image: maxh8086/synaptree-mcp:latest
     restart: unless-stopped
+    mem_limit: 1g
     depends_on:
       neo4j:
         condition: service_healthy
@@ -38,6 +39,8 @@ services:
       SYNAPTREE_TOOLS: ${SYNAPTREE_TOOLS:-all}
       # Off by default. Has no effect unless the image was built with WITH_OCR=1.
       SYNAPTREE_IMAGE_OCR: ${SYNAPTREE_IMAGE_OCR:-0}
+      # Independent of image OCR; off by default and requires WITH_OCR=1 at build time.
+      SYNAPTREE_PDF_OCR: ${SYNAPTREE_PDF_OCR:-0}
       HOST: 0.0.0.0
       SYNAPTREE_WORKSPACE_ROOT: /workspace
       SYNAPTREE_DATA_DIR: /app/data

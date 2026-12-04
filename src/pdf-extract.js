@@ -16,14 +16,14 @@ function assetPath(directory, filename, pattern) {
   return path.join(packageRoot, directory, filename);
 }
 
-class LocalCMapReaderFactory {
+export class LocalCMapReaderFactory {
   async fetch({ name }) {
     const cMapData = new Uint8Array(await readFile(assetPath('cmaps', name, /^[A-Za-z0-9._-]+\.bcmap$/)));
     return { cMapData, isCompressed: true };
   }
 }
 
-class LocalStandardFontDataFactory {
+export class LocalStandardFontDataFactory {
   async fetch({ filename }) {
     return new Uint8Array(await readFile(assetPath('standard_fonts', filename, /^[A-Za-z0-9._-]+\.(?:pfb|ttf)$/i)));
   }
@@ -79,6 +79,19 @@ async function readPage(page, remaining, pendingStreams) {
 
 /** Extract local, bounded PDF text. Parser/module failures outside known invalid-PDF cases propagate. */
 export async function extractPdf(input, limits = {}) {
+  const result = await preflightPdf(input, limits);
+  if (result.status !== 'ok') return result;
+  try {
+    if (!result.pages.some(({ text }) => /\S/u.test(text))) return skipped('no_text');
+    return { status: 'ok', pages: result.pages, totalCodePoints: result.totalCodePoints };
+  }
+  finally {
+    await result.task.destroy().catch(() => {});
+  }
+}
+
+/** Open and validate the complete document while retaining ownership for a caller that needs page rendering. */
+export async function preflightPdf(input, limits = {}) {
   const maxBytes = limits.maxBytes ?? MAX_BYTES;
   const maxPages = limits.maxPages ?? MAX_PAGES;
   const maxCodePoints = limits.maxCodePoints ?? MAX_CODE_POINTS;
@@ -86,6 +99,7 @@ export async function extractPdf(input, limits = {}) {
   if (bytes.byteLength > maxBytes) return skipped('oversize');
 
   let task;
+  let retained = false;
   const pendingStreams = [];
   try {
     const { getDocument } = await pdfjs();
@@ -95,6 +109,7 @@ export async function extractPdf(input, limits = {}) {
       stopAtErrors: true,
       enableXfa: false,
       useWorkerFetch: false,
+      useSystemFonts: false,
       CMapReaderFactory: LocalCMapReaderFactory,
       StandardFontDataFactory: LocalStandardFontDataFactory,
     });
@@ -112,15 +127,17 @@ export async function extractPdf(input, limits = {}) {
       totalCodePoints += [...result.text].length;
       pages.push({ page: pageNumber, text: result.text });
     }
-    if (!pages.some(({ text }) => /\S/u.test(text))) return skipped('no_text');
-    return { status: 'ok', pages, totalCodePoints };
+    for (const cancel of pendingStreams) await cancel();
+    pendingStreams.length = 0;
+    retained = true;
+    return { status: 'ok', task, doc, pages, totalCodePoints };
   } catch (error) {
     if (error?.name === 'PasswordException') return skipped('encrypted');
     if (knownPdfErrors.has(error?.name)) return skipped('invalid_pdf');
     throw error;
   } finally {
-    if (task) await task.destroy().catch(() => {});
-    for (const cancel of pendingStreams) await cancel();
+    if (task && !retained) await task.destroy().catch(() => {});
+    if (!retained) for (const cancel of pendingStreams) await cancel();
   }
 }
 
