@@ -55,6 +55,8 @@ test('search_documents hashes every exact query token, scopes before ordering an
   assert.ok(search.cypher.indexOf('WHERE n.user_id=$u AND n.repo_name=$r') < search.cypher.indexOf('ORDER BY'));
   assert.equal(search.params.fetch, 6);
   assert.ok(search.cypher.indexOf("n.document_format IN ['markdown','pdf']") < search.cypher.indexOf('ORDER BY'));
+  assert.ok(search.cypher.indexOf("coalesce(n.document_ocr,false)=false") < search.cypher.indexOf('ORDER BY'));
+  assert.ok(search.cypher.includes('document_ocr_revision=$pdfRevision'));
   assert.ok(search.cypher.indexOf('ORDER BY') < search.cypher.indexOf('LIMIT toInteger($fetch)'));
   assert.ok(!/\bphrase\b|\bneedle\b/i.test(terms.slice(1).join(' ')));
   assert.ok(search.cypher.includes('qualified_name ASC'));
@@ -107,8 +109,10 @@ test('legacy graph export omits document only nodes and only returns edges with 
   ctx.db.run = async (cypher) => {
     if (cypher.includes('properties(n)')) return [
       { p: { qualified_name: 'repo.guide.Topic', name: 'Topic', document_content: 'secret', document_terms: 'digest',
-        document_scope: 'scope', document_format: 'markdown', document_truncated: false, start_line: 1 }, l: ['Resource'] },
-      { p: { qualified_name: 'repo.guide.File', name: 'guide.md' }, l: ['File'] },
+        document_scope: 'scope', document_format: 'markdown', document_truncated: false, start_line: 1,
+        document_ocr: true, pdf_ocr_native_text: 'native', pdf_ocr_revision: 'revision', pdf_ocr_pages: '{}' }, l: ['Resource'] },
+      { p: { qualified_name: 'repo.guide.File', name: 'guide.md', pdf_native_pending: true, pdf_ocr_attempted: true,
+        pdf_ocr_partial: true, pdf_ocr_revision: 'revision' }, l: ['File'] },
     ];
     assert.match(cypher, /coalesce\(a\.document_only,false\)=false AND coalesce\(b\.document_only,false\)=false/);
     return [{ from: 'repo.guide.File', to: 'repo.guide.Topic', type: 'DEFINES' }];
@@ -118,6 +122,9 @@ test('legacy graph export omits document only nodes and only returns edges with 
   assert.equal(data.nodes[0].document_terms, undefined);
   assert.equal(data.nodes[0].document_scope, undefined);
   assert.equal(data.nodes[0].document_format, undefined);
+  for (const key of ['document_ocr', 'pdf_ocr_native_text', 'pdf_ocr_revision', 'pdf_ocr_pages', 'pdf_native_pending', 'pdf_ocr_attempted', 'pdf_ocr_partial']) {
+    assert.equal(data.nodes.some((node) => Object.hasOwn(node, key)), false, key);
+  }
   const names = new Set(data.nodes.map((node) => node.qualified_name));
   assert.ok(data.edges.every((edge) => names.has(edge.from) && names.has(edge.to)));
 });
@@ -142,7 +149,9 @@ test('import_graph preserves edge-only merge patches and strips document-only pa
   ctx.db.importGraph = async (_tenant, nodes, edges) => { captured = { nodes, edges }; };
   const result = await runTool(ctx, 'import_graph', { project: 'repo', data: { format: 'synaptree-export/1',
     nodes: [
-      { label: 'Resource', qualified_name: 'repo.guide.heading', document_content: 'secret', document_scope: 'scope' },
+      { label: 'Resource', qualified_name: 'repo.guide.heading', document_content: 'secret', document_scope: 'scope',
+        document_ocr: true, document_ocr_revision: 'revision', pdf_ocr_native_text: 'native', pdf_ocr_revision: 'revision',
+        pdf_ocr_pages: '{}', pdf_ocr_attempted: true, pdf_ocr_partial: false, pdf_native_pending: false },
       { label: 'Resource', qualified_name: 'repo.__doc.page.1', document_only: true, document_content: 'private' },
     ], edges: [
       { from: 'existing-node', to: 'another-existing-node', type: 'CALLS' },

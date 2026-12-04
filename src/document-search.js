@@ -55,6 +55,7 @@ export function formatDocumentHit(row, wanted) {
   result.source_truncated = !!row.document_truncated;
   // OCR text has no line or page; the marker tells a reader the text was recognised, not copied from the file.
   if (row.document_format === 'image') result.ocr = true;
+  if (row.document_format === 'pdf' && row.document_ocr === true) result.ocr = true;
   return result;
 }
 

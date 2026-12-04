@@ -29,6 +29,7 @@ import { checkChanges } from './check-changes.js';
 import { checkOverlap } from './check-overlap.js';
 import { documentScope, documentTokenDigests } from './document.js';
 import { documentSearchResponse, formatDocumentHit, validateDocumentQuery } from './document-search.js';
+import { PDF_OCR_REVISION } from './pdf-ocr-state.js';
 import { getAuthoredNote, getAuthoredNoteSequence, importNotes, listAuthoredNotesForProjection, saveNote, searchAuthoredNotePage, setNoteState } from './note-store.js';
 import { getEligibleLegacyNote, listEligibleLegacyNotes, legacyNoteExcerpt } from './note-legacy.js';
 import { buildNoteProjection, decodeNoteCursor, encodeNoteCursor, listRepositoryNotes, resolveNotePage } from './note-projection.js';
@@ -708,15 +709,16 @@ export function buildTools() {
   const documentQuerySchema = z.string().superRefine((value, issue) => {
     if (!validateDocumentQuery(value)) issue.addIssue({ code: 'custom', message: 'query must have 1–200 code points and 1–10 Unicode letter/number tokens' });
   });
-  add('search_documents', 'Search indexed Markdown sections, PDF text pages and, only when the server runs with SYNAPTREE_IMAGE_OCR=1, OCR text from PNG and JPEG images, using exact Unicode tokens. Image results have no line or page and carry ocr:true.',
+  add('search_documents', 'Search indexed Markdown sections, native PDF text pages and PNG/JPEG OCR text when SYNAPTREE_IMAGE_OCR=1, plus PDF OCR text when SYNAPTREE_PDF_OCR=1 and its revision is current. PDF OCR and image OCR are independently gated. OCR hits carry ocr:true; PDF hits keep their page, while image hits have no line or page.',
     { project, query: documentQuerySchema, limit: z.number().int().min(1).max(50).optional() },
     async (ctx, a) => {
       const parsed = validateDocumentQuery(a.query);
       if (!parsed) throw new HttpError(400, 'invalid document query');
       const limit = a.limit ?? 25;
       const t = tenant(ctx, a.project);
-      // Image text is filtered out at query time when the switch is off, so stale text from an earlier run stays hidden.
+      // Image and PDF OCR are independently filtered at query time, so stale or disabled text stays hidden before limits.
       const ocr = !!ctx.cfg?.imageOcr;
+      const pdfOcr = !!ctx.cfg?.pdfOcr;
       const formats = ocr ? ['markdown', 'pdf', 'image'] : ['markdown', 'pdf'];
       const truncatable = ocr ? ['markdown', 'image'] : ['markdown'];
       const list = (values) => `[${values.map((value) => `'${value}'`).join(',')}]`;
@@ -725,19 +727,33 @@ export function buildTools() {
         return await readyGraphRead(ctx, a.project, async () => {
           const scope = documentScope(t.user_id, a.project);
           const q = [scope, ...documentTokenDigests(parsed.query)].join(' AND ');
-          const params = { u: t.user_id, r: a.project, scope, q, fetch: limit + 1, ocr };
+          const params = { u: t.user_id, r: a.project, scope, q, fetch: limit + 1, ocr, pdfOcr, pdfRevision: PDF_OCR_REVISION };
           const [rows, coverage, skips] = await Promise.all([
             ctx.db.run(`CALL db.index.fulltext.queryNodes('document_fulltext_idx', $q) YIELD node AS n, score
               WHERE n.user_id=$u AND n.repo_name=$r AND n:Resource AND n.document_scope=$scope
                 AND n.document_format IN ${list(formats)}
+                AND (n.document_format <> 'pdf' OR coalesce(n.document_ocr,false)=false OR ($pdfOcr AND n.document_ocr_revision=$pdfRevision))
               RETURN n.qualified_name AS qualified_name, n.file_path AS file_path, n.document_format AS document_format,
                 n.page AS page, n.start_line AS start_line, n.document_content AS document_content,
-                n.document_truncated AS document_truncated, score
+                n.document_truncated AS document_truncated, n.document_ocr AS document_ocr, score
               ORDER BY score DESC, file_path ASC, coalesce(page,start_line) ASC, qualified_name ASC
               LIMIT toInteger($fetch)`, params),
             ctx.db.run(`MATCH (n:${ROOT_LABEL} {user_id:$u, repo_name:$r}) WHERE n:Resource AND n.document_scope=$scope
-              AND n.document_format IN ${list(truncatable)} AND n.document_truncated=true RETURN count(n) AS count`, params),
-            ctx.db.run(`MATCH (f:File {user_id:$u, repo_name:$r}) WHERE f.document_status='skipped' AND (coalesce(f.language,'') <> 'image' OR $ocr)
+              AND n.document_truncated=true
+              AND (n.document_format IN ${list(truncatable)} OR (n.document_format='pdf'
+                AND (coalesce(n.document_ocr,false)=false OR ($pdfOcr AND n.document_ocr_revision=$pdfRevision))))
+              RETURN count(n) AS count`, params),
+            ctx.db.run(`MATCH (f:File {user_id:$u, repo_name:$r})
+              WITH f, toLower(coalesce(f.file_path,'')) ENDS WITH '.pdf' AS isPdf,
+                coalesce(f.document_skip_reason,'') IN ['invalid_pdf','encrypted','oversize','too_many_pages','too_much_text'] AS terminalPdfSkip
+              WHERE (isPdf AND $pdfOcr AND NOT terminalPdfSkip AND (
+                coalesce(f.pdf_ocr_partial,false)=true OR
+                coalesce(f.pdf_ocr_revision,'') <> $pdfRevision OR
+                NOT EXISTS { MATCH (p:Resource {user_id:$u, repo_name:$r, file_path:f.file_path})
+                  WHERE p.document_format='pdf' AND p.document_scope=$scope AND coalesce(p.document_terms,'') <> ''
+                    AND (coalesce(p.document_ocr,false)=false OR p.document_ocr_revision=$pdfRevision) }
+              )) OR (f.document_status='skipped' AND (coalesce(f.language,'') <> 'image' OR $ocr)
+                AND (NOT isPdf OR NOT $pdfOcr OR terminalPdfSkip))
               RETURN count(f) AS count`, params),
           ]);
           const count = (value) => Number(value?.toNumber?.() ?? value ?? 0);
@@ -1024,7 +1040,9 @@ export function buildTools() {
       return {
         format: 'synaptree-export/1', project: a.project,
         nodes: nodes.map((x) => { const { user_id, repo_name, embedding, source, refs, document_content, document_terms, document_scope,
-          document_truncated, document_format, document_status, document_skip_reason, document_extraction_version, image_extraction_version, document_only, page, ...rest } = x.p;
+          document_truncated, document_format, document_status, document_skip_reason, document_extraction_version, image_extraction_version, document_only, page,
+          pdf_native_pending, pdf_ocr_revision, pdf_ocr_attempted, pdf_ocr_partial, pdf_ocr_pages, document_ocr, document_ocr_revision,
+          pdf_ocr_native_text, ...rest } = x.p;
           return { ...rest, label: x.l.find((l) => NODE_LABELS.includes(l)) ?? 'Function' }; }),
         edges: edges.map((e) => ({ ...e, lines: e.lines?.map(Number) ?? null })), annotations: ctx.store.get('annotations', {})[pkey(ctx, a.project)] ?? {},
       };
@@ -1058,7 +1076,8 @@ export function buildTools() {
       }
       const documentOnlyNames = new Set(a.data.nodes.filter((n) => n.document_only).map((n) => n.qualified_name));
       const documentFields = new Set(['document_content', 'document_terms', 'document_scope', 'document_truncated',
-        'document_format', 'document_status', 'document_skip_reason', 'document_extraction_version', 'image_extraction_version', 'document_only', 'page']);
+        'document_format', 'document_status', 'document_skip_reason', 'document_extraction_version', 'image_extraction_version', 'document_only', 'page',
+        'pdf_native_pending', 'pdf_ocr_revision', 'pdf_ocr_attempted', 'pdf_ocr_partial', 'pdf_ocr_pages', 'document_ocr', 'document_ocr_revision', 'pdf_ocr_native_text']);
       const nodes = a.data.nodes.filter((n) => !n.document_only).map((n) => Object.fromEntries(Object.entries(n).filter(([key]) => !documentFields.has(key))));
       const edges = a.data.edges.filter((e) => !documentOnlyNames.has(e.from) && !documentOnlyNames.has(e.to));
       await ctx.db.importGraph(tenant(ctx, a.project), nodes, edges);
