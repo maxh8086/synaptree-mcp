@@ -9,7 +9,7 @@ import { resolveContainer } from '../src/launcher.js';
 const HOOK_DEADLINE_MS = 12_000;
 const STORE_TIMEOUT_MS = 5_000;
 const DOCKER_PS_TIMEOUT_MS = 3_000;
-const LOOKUP_TOOLS = /mcp__.*synaptree.*__(search_graph|search_code|get_repo_contracts|locate)$/;
+const LOOKUP_TOOLS = /^(?:mcp__.*synaptree.*__|mcp_.*synaptree.*_)(search_graph|search_code|get_repo_contracts|locate)$/;
 const SERVER_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 function run(command, args, options, runner) {
@@ -73,18 +73,42 @@ function guardRequest(request, { root, env, runner, resolver, started }) {
   return validResponse(result.stdout, request.op);
 }
 
+function normalizeEvent(event) {
+  if (!event || typeof event !== 'object') return { format: 'claude', eventName: '', toolName: '', toolInput: {}, sessionId: '', cwd: undefined };
+  if (typeof event.hookEventName === 'string' || (event.toolCall && typeof event.toolCall === 'object')) {
+    return {
+      format: 'antigravity',
+      eventName: event.hookEventName ?? '',
+      toolName: event.toolCall?.name ?? '',
+      toolInput: event.toolCall?.args ?? {},
+      sessionId: event.conversationId ?? '',
+      cwd: typeof event.cwd === 'string' && event.cwd ? event.cwd : undefined,
+    };
+  }
+  return {
+    format: 'claude',
+    eventName: event.hook_event_name ?? '',
+    toolName: event.tool_name ?? '',
+    toolInput: event.tool_input ?? {},
+    sessionId: event.session_id ?? '',
+    cwd: undefined,
+  };
+}
+
 export function handleHook(event, options = {}) {
+  const norm = normalizeEvent(event);
   const env = options.env ?? process.env;
-  const cwd = path.resolve(options.cwd ?? process.cwd());
+  const cwd = path.resolve(options.cwd ?? norm.cwd ?? process.cwd());
   const runner = options.runner ?? spawnSync;
   const resolver = options.resolveContainer ?? resolveContainer;
   const exists = options.existsSync ?? fs.existsSync;
   const stat = options.statSync ?? fs.statSync;
   const started = Date.now();
+  const isWriteTool = /^(Write|Edit|write_file|edit_file)$/.test(norm.toolName);
   try {
     const { root, project } = identity(cwd, env, runner);
-    if (event?.hook_event_name === 'PreToolUse' && /^(Write|Edit)$/.test(event.tool_name ?? '')) {
-      const target = event.tool_input?.file_path;
+    if (norm.eventName === 'PreToolUse' && isWriteTool) {
+      const target = norm.toolInput?.file_path ?? norm.toolInput?.Path;
       if (typeof target !== 'string' || !target) return { code: 0 };
       const absoluteTarget = path.resolve(cwd, target);
       if (exists(absoluteTarget)) return { code: 0 };
@@ -98,21 +122,25 @@ export function handleHook(event, options = {}) {
       const staticResult = validateTargetPath(relPath, 'create', { utilDirExists, hasLookup: true });
       let answer;
       try {
-        answer = guardRequest({ op: 'check', project, session: event.session_id ?? '', path: relPath, operation: 'create', utilDirExists }, { root, env, runner, resolver, started });
+        answer = guardRequest({ op: 'check', project, session: norm.sessionId, path: relPath, operation: 'create', utilDirExists }, { root, env, runner, resolver, started });
       } catch { /* The host still applies static rules when the store is unavailable. */ }
-      if (answer && typeof answer.allowed === 'boolean') return answer.allowed ? { code: 0 } : { code: 2, stderr: answer.message || answer.code || 'Path blocked by guardrails.' };
+      if (answer && typeof answer.allowed === 'boolean') {
+        return answer.allowed
+          ? { code: 0 }
+          : { code: 2, stderr: answer.message || answer.code || 'Path blocked by guardrails.' };
+      }
       if (!staticResult.allowed) return { code: 2, stderr: staticResult.message };
       if (lookupLocation(relPath)) return { code: 2, stderr: `store_unreachable: ${validateTargetPath(relPath, 'create', { utilDirExists, hasLookup: false }).message}` };
       return { code: 0 };
     }
-    if (event?.hook_event_name === 'PostToolUse' && LOOKUP_TOOLS.test(event.tool_name ?? '')) {
-      const toolProject = event.tool_input?.project;
-      if (!event.session_id || toolProject !== project) return { code: 0 };
-      guardRequest({ op: 'lookup', project, session: event.session_id, tool: event.tool_name }, { root, env, runner, resolver, started });
+    if (norm.eventName === 'PostToolUse' && LOOKUP_TOOLS.test(norm.toolName)) {
+      const toolProject = norm.toolInput?.project;
+      if (!norm.sessionId || toolProject !== project) return { code: 0 };
+      guardRequest({ op: 'lookup', project, session: norm.sessionId, tool: norm.toolName }, { root, env, runner, resolver, started });
       return { code: 0 };
     }
   } catch (error) {
-    if (event?.hook_event_name === 'PreToolUse' && /^(Write|Edit)$/.test(event.tool_name ?? '')) {
+    if (norm.eventName === 'PreToolUse' && isWriteTool) {
       return { code: 2, stderr: error.message || 'Guard hook failed.' };
     }
   }
@@ -122,8 +150,21 @@ export function handleHook(event, options = {}) {
 async function main() {
   let input = '';
   for await (const chunk of process.stdin) input += chunk;
-  let outcome;
-  try { outcome = handleHook(JSON.parse(input)); } catch { outcome = { code: 0 }; }
+  let parsed;
+  try { parsed = JSON.parse(input); } catch { parsed = null; }
+  const norm = normalizeEvent(parsed);
+  const outcome = parsed ? handleHook(parsed) : { code: 0 };
+  if (norm.format === 'antigravity') {
+    if (norm.eventName === 'PreToolUse') {
+      const payload = outcome.code === 2
+        ? { decision: 'deny', reason: outcome.stderr || 'Blocked by Synaptree guardrails.' }
+        : { decision: 'allow' };
+      process.stdout.write(`${JSON.stringify(payload)}\n`);
+    } else {
+      process.stdout.write('{}\n');
+    }
+    return;
+  }
   if (outcome.code === 2) {
     process.stderr.write(`${outcome.stderr || 'Blocked by Synaptree guardrails.'}\n`);
     process.exitCode = 2;

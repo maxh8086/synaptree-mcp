@@ -175,3 +175,43 @@ test('hooks configuration has the approved matchers and exec form', () => {
   assert.equal(post.matcher, 'mcp__.*synaptree.*__(search_graph|search_code|get_repo_contracts|locate)$');
   assert.equal(new RegExp(post.matcher).test('mcp__synaptree__locate_more'), false);
 });
+
+test('antigravity PreToolUse and PostToolUse payloads are normalized and formatted as JSON', () => {
+  const root = path.join(os.tmpdir(), 'synaptree-hook-agy');
+  const { runner, calls } = fakeRunner();
+  const allowed = handleHook({
+    hookEventName: 'PreToolUse',
+    conversationId: 'conv-1',
+    cwd: root,
+    toolCall: { id: 't1', name: 'write_file', args: { Path: path.join(root, 'src/utils/new.js') } },
+  }, { env: { SYNAPTREE_GUARD_TRANSPORT: 'local' }, runner });
+  assert.deepEqual(allowed, { code: 0 });
+
+  const lookup = handleHook({
+    hookEventName: 'PostToolUse',
+    conversationId: 'conv-1',
+    cwd: root,
+    toolCall: { id: 't2', name: 'mcp_synaptree_locate', args: { project: path.basename(root) } },
+  }, { env: { SYNAPTREE_GUARD_TRANSPORT: 'local' }, runner });
+  assert.deepEqual(lookup, { code: 0 });
+  const lookupCall = calls.filter((c) => c.command === 'node').at(-1);
+  assert.equal(JSON.parse(lookupCall.options.input).op, 'lookup');
+  assert.equal(JSON.parse(lookupCall.options.input).session, 'conv-1');
+
+  const deniedProc = spawnSync(process.execPath, [path.join(repo, 'scripts/guard-hook.mjs')], {
+    cwd: repo,
+    env: { ...process.env, SYNAPTREE_GUARD_TRANSPORT: 'local' },
+    input: JSON.stringify({
+      hookEventName: 'PreToolUse',
+      conversationId: 'conv-1',
+      cwd: root,
+      toolCall: { id: 't3', name: 'write_file', args: { Path: path.join(root, 'notes.md') } },
+    }),
+    encoding: 'utf8',
+    timeout: 5_000,
+  });
+  assert.equal(deniedProc.status, 0);
+  const parsedOut = JSON.parse(deniedProc.stdout);
+  assert.equal(parsedOut.decision, 'deny');
+  assert.match(parsedOut.reason, /Markdown/);
+});
