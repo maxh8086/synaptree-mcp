@@ -5,6 +5,7 @@ node_modules/
 data/
 *.log
 .claude/
+AGENTS.md
 demo-erd.db
 dist-client/
 
