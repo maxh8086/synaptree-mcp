@@ -6,6 +6,8 @@ data/
 *.log
 .claude/
 AGENTS.md
+CLAUDE.md
+GEMINI.md
 demo-erd.db
 dist-client/
 
