@@ -47,6 +47,7 @@
 
 #### Tool profile and guardrail checks
 
+- Added `skills/synaptree/SKILL.md` and Antigravity hook payload support in `scripts/guard-hook.mjs` (`hookEventName`, `toolCall`, `write_file`/`edit_file`, JSON `allow`/`deny` stdout) so the Synaptree plugin works natively in Antigravity as well as Claude Code.
 - `SYNAPTREE_TOOLS=core|all` (default `all`) limits the MCP tool list to the finding and checking tools. Any other value stops startup. MCP calls now reject unknown arguments; the HTTP API is unchanged.
 - `locate` returns a symbol's code and direct callers in one lookup.
 - `check_changes` lists findings for the changes since a base: completion gate reasons and findings, removed symbols still referenced, and callers of changed symbols. Read-only.
