@@ -703,6 +703,34 @@ test('source facts survive index writes, unchanged legacy skips, and force backf
   assert.equal(file.generated_header, false);
 });
 
+test('withIndexWriter heartbeats while a build runs and stops when it ends or fails', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const flush = async () => { for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r)); };
+  const scenario = async (fail) => {
+    const db = fakeDb(); const touches = []; const calls = { finish: 0, fail: 0 };
+    let release; const gate = new Promise((r) => { release = r; });
+    db.beginIndexBuild = async () => 'writer';
+    db.touchIndexBuild = async (tt, token) => { touches.push(token); };
+    db.finishIndexBuild = async () => { calls.finish++; };
+    db.failIndexBuild = async () => { calls.fail++; };
+    const replace = db.replaceFile;
+    db.replaceFile = async (...args) => { await gate; if (fail) throw new Error('boom'); return replace(...args); };
+    const run = indexFiles(db, T, 'proj', [{ rel: 'src/a.js', source: 'export function a() {}' }]);
+    await flush();
+    t.mock.timers.tick(15000);
+    t.mock.timers.tick(15000);
+    assert.ok(touches.length >= 2 && touches.every((x) => x === 'writer'));
+    release();
+    await run.catch(() => {});
+    const settled = touches.length;
+    t.mock.timers.tick(60000);
+    assert.equal(touches.length, settled, 'heartbeat must stop after the build ends');
+    return calls;
+  };
+  assert.deepEqual(await scenario(false), { finish: 1, fail: 0 });
+  assert.deepEqual(await scenario(true), { finish: 0, fail: 1 });
+});
+
 test('local source refresh skips missing legacy facts until a forced re-index', async (t) => {
   const db = fakeDb(), rel = 'legacy.js', source = ['first', 'second', ''].join(String.fromCharCode(13, 10)), root = tmp();
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));

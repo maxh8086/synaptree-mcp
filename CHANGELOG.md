@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- A build that stopped partway no longer blocks re-indexing. Writers hold a lease renewed every 15s; after 2 minutes of silence the next `index_repository` takes over, and projects already stuck recover on their next `index_repository`. Branch `fix/v1.2.1-stale-writer-token`.
+
 ### Added
 
 #### Document search and indexing

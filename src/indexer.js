@@ -6,7 +6,7 @@ import { parseSource } from './parser.js';
 import { extractTree, extractLite, extractResource, extractMarkdown } from './extract.js';
 import { buildFile, linkRefs, NameIndex, resolveImports, proveLlmBinding } from './linker.js';
 import { deriveSourceFacts } from './refactor-candidates.js';
-import { DEFAULT_IGNORE_DIRS, REFS_VERSION, currentRefs } from './constants.js';
+import { DEFAULT_IGNORE_DIRS, REFS_VERSION, currentRefs, INDEX_HEARTBEAT_MS } from './constants.js';
 import { ignoredPaths } from './gitignore.js';
 import { DOCUMENT_EXTRACTION_VERSION, documentScope, documentTokenDigests, documentTokens } from './document.js';
 import { extractPdf } from './pdf-extract.js';
@@ -404,6 +404,9 @@ async function withIndexWriter(db, t, work, meta = null) {
     throw Object.assign(new Error('index_conflict'), { code: 'index_conflict', status: 409, retryable: true,
       extra: { code: 'index_conflict' } });
   }
+  // Renews the writer lease so a long build is not mistaken for a dead one.
+  const heartbeat = db.touchIndexBuild && setInterval(() => { db.touchIndexBuild(t, token).catch(() => {}); }, INDEX_HEARTBEAT_MS);
+  heartbeat?.unref?.();
   try {
     const value = await work(token);
     if (value?.failed > 0 || meta?.incomplete) {
@@ -415,6 +418,8 @@ async function withIndexWriter(db, t, work, meta = null) {
   } catch (err) {
     await db.failIndexBuild?.(t, token).catch(() => {});
     throw err;
+  } finally {
+    clearInterval(heartbeat);
   }
 }
 

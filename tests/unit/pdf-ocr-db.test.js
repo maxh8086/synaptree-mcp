@@ -25,14 +25,15 @@ function fakeDb(initial = null) {
         } else if (query.includes('SET s.lock = true')) {
           // The transaction write lock serializes all subsequent state checks.
         } else if (query.includes('RETURN coalesce(s.revision, 0) AS revision')) {
-          return result(state ? [{ revision: state.revision ?? 0, writer_token: state.writer_token }] : []);
+          const held = state?.writer_token != null && Date.now() - (state.writer_seen_at ?? 0) < 120_000;
+          return result(state ? [{ revision: state.revision ?? 0, writer_token: state.writer_token, held }] : []);
         } else if (query.includes('SET s.write_seq = coalesce(s.write_seq, 0) + 1 RETURN')) {
           if (state?.writer_token !== p.token) return result([]);
           state.write_seq = (state.write_seq ?? 0) + 1;
           return result([{ seq: state.write_seq }]);
         } else if (query.includes("s.readiness = 'building'")) {
           state = { ...state, writer_token: p.token, readiness: 'building', policy_version: p.policy,
-            revision: (state.revision ?? 0) + 1 };
+            writer_seen_at: Date.now(), revision: (state.revision ?? 0) + 1 };
         } else if (query.includes('DETACH DELETE n')) {
           graph = { ...graph, files: [], pages: [], edges: [] };
         } else if (query.includes('UNWIND $rows AS row MERGE (n:CodeNode')) {
@@ -117,13 +118,25 @@ test('PDF page lookup excludes same-path rows from other scopes, hashes, and res
 test('conditional admission rejects stale revisions and active writers atomically', async () => {
   for (const initial of [
     { revision: 4, readiness: 'ready', writer_token: null },
-    { revision: 4, readiness: 'ready', writer_token: 'active' },
+    { revision: 4, readiness: 'ready', writer_token: 'active', writer_seen_at: Date.now() },
   ]) {
     const { db, getState } = fakeDb(initial);
     await assert.rejects(db.beginIndexBuild(tenant, { expectedRevision: 5 }), { code: 'index_conflict', status: 409, retryable: true });
     assert.deepEqual(getState(), initial);
   }
   assert.equal(await fakeDb().db.indexWriteRevision(tenant), 0);
+});
+
+test('conditional admission takes over a token whose lease expired or was never stamped', async () => {
+  for (const initial of [
+    { revision: 4, readiness: 'building', writer_token: 'dead', writer_seen_at: Date.now() - 300_000 },
+    { revision: 4, readiness: 'building', writer_token: 'legacy' },
+  ]) {
+    const { db, getState } = fakeDb(initial);
+    const token = await db.beginIndexBuild(tenant, { expectedRevision: 4 });
+    assert.ok(token && token !== initial.writer_token);
+    assert.equal(getState().writer_token, token);
+  }
 });
 
 test('conditional writer advances the fence and replacement writes File, pages, and edges in one transaction', async () => {
