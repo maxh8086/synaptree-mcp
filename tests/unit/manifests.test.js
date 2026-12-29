@@ -139,7 +139,7 @@ test('complete phase permits contract lookups and guardrail-only project deletio
   assert.equal(ctx.store.get('guardrails', {})['u/p'].lookups.s2.tool, 'get_repo_contracts');
   const dry = await call(ctx, 'delete_project', { dry_run: true });
   assert.equal(dry.nodes, 0);
-  const out = await call(ctx, 'delete_project', { delete_token: dry.delete_token, confirm_name: 'p', confirm_phrase: 'yes, delete my repo' });
+  const out = await call(ctx, 'delete_project', { delete_token: dry.delete_token, confirm_name: 'p', confirm_phrase: 'yes, delete the index' });
   assert.equal(out.deleted, true);
   assert.equal(out.nodes_removed, 0);
   assert.equal(db.deleted, 1);
@@ -153,7 +153,7 @@ test('delete_project accepts manifest-only projects and still returns 404 for em
   ctx.store.set('guardrails', {});
   const dry = await call(ctx, 'delete_project', { dry_run: true });
   assert.equal(dry.nodes, 0);
-  const out = await call(ctx, 'delete_project', { delete_token: dry.delete_token, confirm_name: 'p', confirm_phrase: 'yes, delete my repo' });
+  const out = await call(ctx, 'delete_project', { delete_token: dry.delete_token, confirm_name: 'p', confirm_phrase: 'yes, delete the index' });
   assert.equal(out.deleted, true);
   assert.equal(db.deleted, 1);
 

@@ -242,8 +242,8 @@ Start the server and open <http://localhost:8787/ui/>. Light and dark themes are
   authorization checkbox; your database and repos are never touched.
 - **Sync:** a collapsible **Add new (Claude | Codex)** banner stays on top of the project table
   with two copy-paste sets: add the MCP once, then say `index this repo` in Claude Code or Codex
-  inside any repo. Force re-sync, delete a project (two guardrails: type the repo name,
-  then type `yes, delete my repo`; this clears the index only). Stale projects can be kept for
+  inside any repo. Force re-sync, delete a project's index (two guardrails: type the repo name,
+  then type `yes, delete the index`; this clears the index only). Stale projects can be kept for
   3 or 6 more months.
 - **Settings:** read-only database connections (PostgreSQL, MySQL, Oracle, ODBC, SQLite, MongoDB),
   LLM provider (Local or API) with editable token guardrails (paid sources only, conservative defaults).

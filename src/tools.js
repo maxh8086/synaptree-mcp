@@ -197,7 +197,7 @@ async function buildAskFlowEvidence(ctx, project, qualifiedName, depth) {
 
 const DAY = 86_400_000;
 const STALE_DAYS = 90;
-const DELETE_PHRASE = 'yes, delete my repo';
+const DELETE_PHRASE = 'yes, delete the index';
 const WRITE_WORDS = /\b(CREATE|MERGE|DELETE|DETACH|SET|REMOVE|DROP|LOAD\s+CSV|FOREACH|CALL)\b/i;
 const tenant = (ctx, project) => ({ user_id: ctx.tenant.user_id, repo_name: project });
 
@@ -651,7 +651,7 @@ export function buildTools() {
     });
 
   add('delete_project',
-    'Remove a project from the synaptree INDEX only (not git, not the local path). Two stages: call with dry_run:true first to get counts and a delete_token; then the HUMAN must type the repo name and the phrase "yes, delete my repo". Agents must never fill confirm_name or confirm_phrase themselves.',
+    'Remove a project from the synaptree INDEX only (not git, not the local path). Two stages: call with dry_run:true first to get counts and a delete_token; then the HUMAN must type the repo name and the phrase "yes, delete the index". Agents must never fill confirm_name or confirm_phrase themselves.',
     { project, dry_run: z.boolean().optional(), delete_token: z.string().optional(), confirm_name: z.string().optional(), confirm_phrase: z.string().optional() },
     async (ctx, a) => {
       const t = tenant(ctx, a.project);
@@ -675,7 +675,7 @@ export function buildTools() {
       if (!rec || rec.exp < Date.now() || rec.user !== t.user_id || rec.project !== a.project) throw new HttpError(400, 'delete_token is invalid or expired; start again with dry_run:true');
       if (a.confirm_name !== a.project) throw new HttpError(400, 'confirm_name does not match the repo name');
       if (a.confirm_phrase !== DELETE_PHRASE) throw new HttpError(400, `confirm_phrase must be exactly "${DELETE_PHRASE}"`);
-      if (rec.nodes !== c) throw new HttpError(409, 'repo changed between steps; start again with dry_run:true');
+      if (rec.nodes !== c) throw new HttpError(409, 'index changed between steps; start again with dry_run:true');
       const removed = c ? await ctx.db.purgeProject(t) : 0;
       if (ctx.db.deleteManifests) await ctx.db.deleteManifests(t);
       ctx.store.update('projects', (all) => { delete all[pkey(ctx, a.project)]; return all; });

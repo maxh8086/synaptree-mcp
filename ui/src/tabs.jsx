@@ -276,7 +276,7 @@ export function SyncTab({ rows, onDeleted }) {
               <tr key={r.project}><td>{r.project}</td><td>{r.indexed}/{r.files}</td>
                 <td className={r.status === 'up to date' ? 'ok' : ''}>{r.status}{stale.includes(r) && <span className="chipbtn" style={{ marginLeft: 6 }}>stale</span>}</td><td className="muted">{r.last}</td>
                 <td><button className="btn ghost" onClick={() => act('/sync/force', { project: r.project }, `Force re-index ${r.project}`)}>Force</button>{' '}
-                  <button className="btn ghost danger-text" onClick={() => setDel(r)}>Delete</button></td></tr>))}
+                  <button className="btn ghost danger-text" onClick={() => setDel(r)}>Delete index</button></td></tr>))}
               {!rows.length && <tr><td colSpan="5" className="hint">No repositories indexed. Use "Add new" above.</td></tr>}</tbody></table>
         </div>
       </div>
