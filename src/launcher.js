@@ -121,7 +121,8 @@ function main() {
   let stdinEnded = false;
   let onStdinEnd = null;
 
-  const cleanup = () => {
+  // stopStack=false: the client is still connected, so only release our lease.
+  const cleanup = (stopStack = true) => {
     if (cleaned) return;
     cleaned = true;
     if (child && child.exitCode === null && child.signalCode === null) {
@@ -137,7 +138,7 @@ function main() {
     try {
       let live = [];
       try { live = readLiveLeases(leaseDir); } catch { /* ignore */ }
-      if (live.length === 0) {
+      if (stopStack && live.length === 0) {
         spawnSync('docker', buildComposeArgs(composeFile, 'stop'), {
           stdio: ['ignore', process.stderr, process.stderr],
         });
@@ -147,7 +148,7 @@ function main() {
     }
   };
 
-  process.on('exit', cleanup);
+  process.on('exit', () => cleanup());
   for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
     process.on(sig, () => process.exit(128));
   }
@@ -217,10 +218,13 @@ function main() {
     process.stdin.pipe(child.stdin);
     child.stdout.pipe(process.stdout);
     child.stderr.pipe(process.stderr);
+    // A write to a dead bridge must not crash the launcher.
+    child.stdin.on('error', () => {});
     onStdinEnd = scheduleKill;
     if (stdinEnded) scheduleKill();
     child.on('close', (code, signal) => {
-      cleanup();
+      // Bridge died while the client is still connected (e.g. server container recreated): keep the stack up.
+      cleanup(stdinEnded);
       process.exit(stdinEnded ? 0 : (signal ? 1 : (code ?? 0)));
     });
   }
