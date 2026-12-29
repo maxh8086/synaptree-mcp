@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 
-export const PHRASE = 'yes, delete my repo';
+export const PHRASE = 'yes, delete the index';
 export const STALE_DAYS = 90;
 
 const send = async (path, body) => {
@@ -48,8 +48,8 @@ export function DeleteDialog({ row, onClose, onDeleted }) {
 
   return (
     <div className="modal-bg" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="modal" role="dialog" aria-modal="true" aria-label={`Delete ${row.project}`}>
-        <h3>Delete “{row.project}” from synaptree?</h3>
+      <div className="modal" role="dialog" aria-modal="true" aria-label={`Delete the index of ${row.project}`}>
+        <h3>Delete the synaptree index of “{row.project}”?</h3>
         {step === 1 && (<>
           <div className="notice">
             <b>This only removes the index.</b>
@@ -119,7 +119,7 @@ export function StaleReminder({ stale, onDelete, onKeep }) {
           <option value="">Action…</option>
           <option value="3">Retain 3 months</option>
           <option value="6">Retain 6 months</option>
-          <option value="delete">Delete…</option>
+          <option value="delete">Delete index…</option>
         </select>
         <button className={`btn${choice === 'delete' ? ' danger' : ''}`} disabled={!choice} onClick={approve}>
           {choice === 'delete' ? 'Review…' : 'Approve'}

@@ -49,7 +49,7 @@
 <text x="434" y="468" fill="#eceef3" font-size="16" font-family="ui-monospace,Consolas,monospace">write clause -&gt; HttpError 403</text>
 <text x="434" y="492" fill="#eceef3" font-size="16" font-family="ui-monospace,Consolas,monospace">$user_id/$repo_name required</text>
 <text x="434" y="516" fill="#eceef3" font-size="16" font-family="ui-monospace,Consolas,monospace">delete_project: name +</text>
-<text x="434" y="540" fill="#eceef3" font-size="16" font-family="ui-monospace,Consolas,monospace">  'yes, delete my repo'</text>
+<text x="434" y="540" fill="#eceef3" font-size="16" font-family="ui-monospace,Consolas,monospace">  'yes, delete the index'</text>
 <text x="434" y="564" fill="#eceef3" font-size="16" font-family="ui-monospace,Consolas,monospace">bind 127.0.0.1, bearer token</text>
 <text x="434" y="588" fill="#eceef3" font-size="16" font-family="ui-monospace,Consolas,monospace">repo + source DBs never written</text>
 <rect x="810" y="410" width="360" height="230" rx="10" fill="#14161b" stroke="#4d8dff" stroke-width="2"/>

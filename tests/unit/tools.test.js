@@ -18,7 +18,7 @@ function makeCtx(nodes = 10) {
   const store = new Store(dir);
   return { ctx: { db, store, llm: new Llm(store), cfg: {}, tenant: { user_id: 'u1' } }, calls, dir };
 }
-const PHRASE = 'yes, delete my repo';
+const PHRASE = 'yes, delete the index';
 
 test('check_changes public description mentions the separate linked-note section', () => {
   const tool = buildTools().find(({ name }) => name === 'check_changes');

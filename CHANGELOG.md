@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changed
+
+- The `delete_project` confirmation phrase is now `yes, delete the index` (was `yes, delete my repo`): only the synaptree index is removed, never the repository. Tool text, web UI and docs say the same. Scripts that send the old phrase must be updated. Branch `fix/v1.2.4-delete-index-wording`.
+
 ### Fixed
 
 - A build that stopped partway no longer blocks re-indexing. Writers hold a lease renewed every 15s; after 2 minutes of silence the next `index_repository` takes over, and projects already stuck recover on their next `index_repository`. Branch `fix/v1.2.1-stale-writer-token`.
