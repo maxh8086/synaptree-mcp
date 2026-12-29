@@ -60,6 +60,7 @@ Tool               Answers                                  How an LLM uses it
 locate             Where is X defined and who calls it?     Simple or qualified name in; code and direct callers out
 check_changes      What did my edits break?                 Project, optional base and head in; findings, SHAs, summary and caller trust out
 check_overlap      Do these branches collide?               2 to 4 refs in; per-pair textual conflicts, shared files, symbols changed on both sides (JavaScript, TypeScript, TSX, Python, Dart), risk, stacking with an order hint, imports of added or removed exports (order hint, or a warning that blocks the hint, or unknown when the import check is unfinished) and rename notes out. Read-only
+check_commit_signing  Why are my commits Unverified on GitHub?  Project, optional ref and limit in; signed/unsigned counts per committer email, plus checks for the agent to run on your machine (GitHub-made commits kept apart; SSH signing not covered)
 search_graph       Where is symbol X defined?               Name or pattern in, TSV of qualified names out
 search_code        Which files mention this text?           Regex in, file:line:text lines out
 search_documents   Find words in Markdown, PDF or image text    Exact Unicode tokens in; bounded section/page excerpts out, image hits marked ocr (full profile)
@@ -71,6 +72,10 @@ detect_changes     Is the index stale?                      Compares the stored 
 ```
 
 Opt in to `get_architecture` candidates with `include_refactor_candidates: true` for up to 10 files and 10 folders, ranked by recent commits and physical lines with distinct caller/callee file counts. A one-time force re-index backfills source-size facts. If history is unavailable, candidates sort by size; history counts commits matching current paths, so earlier file names are not counted. History is supported only for ordinary full local clones.
+
+### Commit signing check
+
+`check_commit_signing` reads recent commit objects (read-only) and reports which are signed and under which committer email; commits made by GitHub itself (committer `noreply@github.com`) are counted apart. The server runs in Docker with the repository read-only and has no `gpg`, `gh` or access to your git config, so it cannot verify anything: it returns checks for the agent to run on your machine, and the agent shows you only the missing steps. Creating or changing a key, typing a passphrase and uploading to GitHub stay your own actions. The checks cover: which `gpg.program` git uses (on Windows, Git Bash's own `gpg` can have no keys), whether a secret key exists, whether the key lists the committer email as a user ID (`gpg --quick-add-uid`; GitHub shows `unknown_key` otherwise), exporting the public key without other addresses (`--export-filter "keep-uid=mbox =~ users.noreply"`), uploading it at https://github.com/settings/gpg/new (account settings, not repository settings), and `gh api repos/OWNER/REPO/commits/SHA --jq .commit.verification`. GitHub's documentation does not say whether old Unverified commits are re-checked after an upload, so the tool does not promise it and does not suggest rewriting history; vigilant mode does not fix it. SSH signing (`gpg.format=ssh`) is not covered.
 
 ## Graph data model
 

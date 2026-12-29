@@ -8,6 +8,8 @@
 
 ### Added
 
+- `feat/v1.2.2-commit-signing-check`: `check_commit_signing` (read-only) reports whether recent commits are signed and under which committer email (GitHub-made commits kept apart) and returns the gpg/GitHub checks for the agent to run on the user's machine. Guide only; SSH signing is not covered. See the README.
+
 #### Document search and indexing
 
 - `search_documents` can find text recognised from PNG and JPEG files. Off by default (`SYNAPTREE_IMAGE_OCR=1`); English OCR runs on the local CPU and only during an explicit `index_repository`, never on read-tool refreshes. Image hits have no `line` or `page` and carry `ocr: true`. The OCR packages (`tesseract.js` 7.0.0, `tesseract.js-core` 7.0.0, `@tesseract.js-data/eng` 1.0.0) are installed separately, and `WITH_OCR=1` bakes them into the Docker image. Recognised text is stored in the graph and can contain secrets; see the README.
