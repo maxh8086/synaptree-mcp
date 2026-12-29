@@ -27,6 +27,7 @@ import { git } from './git.js';
 import { runCompletionGate, utilDirExists } from './scan-gate.js';
 import { checkChanges } from './check-changes.js';
 import { checkOverlap } from './check-overlap.js';
+import { checkCommitSigning, renderCommitSigning } from './commit-signing.js';
 import { documentScope, documentTokenDigests } from './document.js';
 import { documentSearchResponse, formatDocumentHit, validateDocumentQuery } from './document-search.js';
 import { PDF_OCR_REVISION } from './pdf-ocr-state.js';
@@ -774,6 +775,9 @@ export function buildTools() {
 
   add('check_overlap', 'Read-only. Do 2 to 4 local refs collide? For each pair: a textual conflict (git merge-tree, high risk), shared files, shared sensitive paths (migrations, lockfiles, manifests, config), symbols both changed (the same function, method or class changed on both sides since the merge base, medium; JavaScript, TypeScript, TSX, Python and Dart only) and whether one is stacked on the other, with an order hint. Named imports and re-exports of relative JavaScript or TypeScript paths give an order hint when one side adds an export that the other side newly imports (no hint for a cycle, for an import that uses an export a ref removed, or when a file cannot be read or parsed; that pair is unknown then), and a medium warning when one side removes an export that the other side newly imports. Evidence is textual, file and symbol level only, not semantic, build or test. Never reports a pair as safe: unknown means not verified. Writes nothing.',
     { project, refs: z.array(z.string().min(1)).min(2).max(4), max_findings: z.number().int().min(1).max(100).default(20) }, checkOverlap, C.renderOverlapCheck);
+
+  add('check_commit_signing', 'Read-only. Why do my commits show Unverified on GitHub? Reads recent commits of the workspace repository: signature header present or not, committer email, commits made by GitHub itself kept apart. Returns checks for the agent to run on the user\'s machine (the server has no gpg, gh or access to the user\'s git config); show the user only the missing steps. Guide only: creating or changing a key, a passphrase and the GitHub upload are the user\'s own actions. SSH signing (gpg.format=ssh) is not covered. Never verifies a signature.',
+    { project, ref: z.string().min(1).optional(), limit: z.number().int().min(1).max(100).default(20) }, checkCommitSigning, renderCommitSigning);
 
   add('search_code', 'Regex/literal search over the indexed repository files on disk (read-only).',
     { project, pattern: z.string().min(1), limit: z.number().int().min(1).max(200).optional() },
