@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- A build that stopped partway no longer blocks re-indexing. Writers hold a lease renewed every 15s; after 2 minutes of silence the next `index_repository` takes over, and projects already stuck recover on their next `index_repository`. Branch `fix/v1.2.1-stale-writer-token`.
+
 ### Added
 
 - `feat/v1.2.2-commit-signing-check`: `check_commit_signing` (read-only) reports whether recent commits are signed and under which committer email (GitHub-made commits kept apart) and returns the gpg/GitHub checks for the agent to run on the user's machine. Guide only; SSH signing is not covered. See the README.

@@ -1,6 +1,6 @@
 import neo4j from 'neo4j-driver';
 import crypto from 'node:crypto';
-import { ROOT_LABEL, INDEX_NAMES, EMBEDDING_DIMS, NODE_LABELS, REFS_VERSION, RELINK_TYPES, currentRefs, MANIFEST_LABEL, assertLabel, assertEdge } from './constants.js';
+import { ROOT_LABEL, INDEX_NAMES, EMBEDDING_DIMS, NODE_LABELS, REFS_VERSION, RELINK_TYPES, currentRefs, MANIFEST_LABEL, assertLabel, assertEdge, INDEX_LEASE_MS } from './constants.js';
 import { provenanceOf } from './edge-evidence.js';
 import { AST_LABEL, SEMANTIC_LABEL } from './constants.js';
 import { initGraphRagSchema } from './graphrag-schema.js';
@@ -87,22 +87,30 @@ export class Db {
         await session.executeWrite(async (tx) => {
           await tx.run(`MERGE ${STATE} ON CREATE SET s.write_seq = 0, s.linked_seq = 0, s.revision = 0`, params(t));
           await tx.run(`MATCH ${STATE} SET s.lock = true`, params(t));
-          const state = await tx.run(`MATCH ${STATE} RETURN coalesce(s.revision, 0) AS revision, s.writer_token AS writer_token`, params(t));
+          // A token with no writer_seen_at (stuck before leases existed) counts as expired.
+          const state = await tx.run(`MATCH ${STATE} RETURN coalesce(s.revision, 0) AS revision,
+            s.writer_token IS NOT NULL AND timestamp() - coalesce(s.writer_seen_at, 0) < $lease AS held`, { ...params(t), lease: INDEX_LEASE_MS });
           const current = state.records[0];
           const revision = current ? num(current.get('revision')) : 0;
-          if (revision !== options.expectedRevision || current?.get('writer_token')) {
+          if (revision !== options.expectedRevision || current?.get('held')) {
             throw Object.assign(new Error('index_conflict'), { code: 'index_conflict', status: 409, retryable: true, extra: { code: 'index_conflict' } });
           }
-          await tx.run(`MATCH ${STATE} SET s.writer_token = $token, s.readiness = 'building', s.policy_version = $policy,
+          await tx.run(`MATCH ${STATE} SET s.writer_token = $token, s.writer_seen_at = timestamp(), s.readiness = 'building', s.policy_version = $policy,
             s.revision = coalesce(s.revision, 0) + 1`, { ...params(t), token, policy: REFS_VERSION });
         });
       } finally { await session.close(); }
     } else {
       await this.run(`MERGE ${STATE} ON CREATE SET s.write_seq = 0, s.linked_seq = 0
-        SET s.writer_token = $token, s.readiness = 'building', s.policy_version = $policy,
+        SET s.writer_token = $token, s.writer_seen_at = timestamp(), s.readiness = 'building', s.policy_version = $policy,
             s.revision = coalesce(s.revision, 0) + 1`, { ...params(t), token, policy: REFS_VERSION }, { write: true });
     }
     return token;
+  }
+
+  // Renews the writer lease; only the token that owns the build can renew it.
+  async touchIndexBuild(t, token) {
+    await this.run(`MATCH ${STATE} WHERE s.writer_token = $token SET s.writer_seen_at = timestamp()`,
+      { ...params(t), token }, { write: true });
   }
 
   async indexWriteRevision(t) {
@@ -481,7 +489,8 @@ export class Db {
           FOREACH (_ IN CASE WHEN coalesce(e.observed,false) THEN [1] ELSE [] END | REMOVE e.line, e.lines, e.ambiguous, e.inferred SET e.provenance = 'resolved')
           FOREACH (_ IN CASE WHEN coalesce(e.observed,false) THEN [] ELSE [1] END | DELETE e)`, { ...p, paths });
         await this._writeEdges(tx, t, edges);
-        await tx.run(`MATCH ${STATE} SET s.linked_seq = $seq`, { ...p, seq: row.get('seq') });
+        // Relink holds the state lock and can block the heartbeat, so it also renews the lease.
+        await tx.run(`MATCH ${STATE} SET s.linked_seq = $seq, s.writer_seen_at = timestamp()`, { ...p, seq: row.get('seq') });
         return edges.length;
       });
     } finally { await session.close(); }

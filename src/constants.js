@@ -24,6 +24,11 @@ export const PRODUCED_EDGE_TYPES = [
   'CALL_REFERENCE', 'USAGE', 'IMPLEMENTS', 'INHERITS', 'USES_TYPE', 'HANDLES',
 ];
 
+// A writer that has not renewed its lease for INDEX_LEASE_MS is presumed dead and can be replaced;
+// its later writes are still rejected by the token fence.
+export const INDEX_LEASE_MS = 120_000;
+export const INDEX_HEARTBEAT_MS = 15_000;
+
 // Edge types the Pass 2 linker (re)computes from stored per-file references.
 export const REFS_VERSION = 3;
 export const RELINK_TYPES = [
