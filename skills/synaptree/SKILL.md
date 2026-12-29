@@ -22,6 +22,7 @@ Use Synaptree MCP tools to explore, trace, and verify codebases before making ed
 - **`get_architecture`**: Get a high-level summary of counts, layers, entrypoints, and hotspots.
 - **`query_graph`**: Run read-only Cypher queries scoped with `$user_id` and `$repo_name`.
 - **`check_changes` / `check_overlap`**: Inspect impact of local edits or branch collisions.
+- **`check_commit_signing`**: When commits show Unverified on GitHub: returns checks to run on the user's machine; show the user only the missing steps and never create keys, enter passphrases or upload for them. SSH signing is not covered.
 
 ## 3. Guardrails & Repository Contracts
 
